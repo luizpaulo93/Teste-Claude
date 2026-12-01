@@ -1,7 +1,13 @@
 package com.luizpaulo.estudiolive.studio
 
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.drawable.Icon
 import android.content.res.Configuration
 import android.util.Rational
 import android.content.res.ColorStateList
@@ -56,6 +62,8 @@ import com.luizpaulo.estudiolive.util.Mics
 import com.luizpaulo.estudiolive.util.Prefs
 import com.luizpaulo.estudiolive.util.TextRenderer
 
+private const val ACTION_PIP = "com.luizpaulo.estudiolive.PIP"
+
 class StudioActivity : AppCompatActivity() {
     private lateinit var preview: SurfaceView
     private lateinit var bar: View
@@ -70,7 +78,16 @@ class StudioActivity : AppCompatActivity() {
     private var surfH = 0
     private var clean = false
     private var inPip = false
-    private var pipAuto: Boolean? = null
+    private var pipState: String? = null
+
+    private val pipReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            when (i.getStringExtra("a")) {
+                "rec" -> toggleRec()
+                "live" -> pipLive()
+            }
+        }
+    }
     private var sourcesSheet: BottomSheetDialog? = null
     private var sourcesBody: LinearLayout? = null
     private var afterProjection: (() -> Unit)? = null
@@ -144,8 +161,14 @@ class StudioActivity : AppCompatActivity() {
             }
         })
 
+        ContextCompat.registerReceiver(this, pipReceiver, IntentFilter(ACTION_PIP), ContextCompat.RECEIVER_NOT_EXPORTED)
         ContextCompat.startForegroundService(this, Intent(this, StudioService::class.java))
         waitEngine()
+    }
+
+    override fun onDestroy() {
+        try { unregisterReceiver(pipReceiver) } catch (_: Exception) {}
+        super.onDestroy()
     }
 
     private fun waitEngine() {
@@ -173,13 +196,14 @@ class StudioActivity : AppCompatActivity() {
         override fun run() {
             val e = engine
             val st = e?.statusText()
-            pill.visibility = if (st != null && !clean && !inPip) View.VISIBLE else View.GONE
-            val auto = e?.isEncoding == true
-            if (Build.VERSION.SDK_INT >= 31 && auto != pipAuto) {
-                pipAuto = auto
+            pill.visibility = if (st != null && !clean) View.VISIBLE else View.GONE
+            pill.text = if (inPip) compactStatus(e) else st ?: ""
+            pill.textSize = if (inPip) 10f else 13f
+            val state = "${e?.rtmp != null}|${e?.recorder != null}|${e?.isEncoding == true}"
+            if (state != pipState) {
+                pipState = state
                 try { setPictureInPictureParams(pipParams()) } catch (_: Exception) {}
             }
-            pill.text = st ?: ""
             val live = e?.rtmp != null
             btnLive.text = if (live) "Encerrar" else "Ao vivo"
             btnLive.backgroundTintList = ColorStateList.valueOf(if (live) Color.parseColor("#3A3D45") else Color.parseColor("#FF4D4F"))
@@ -349,8 +373,30 @@ class StudioActivity : AppCompatActivity() {
 
     // ---------- Prévia flutuante (picture-in-picture) ----------
 
+    private fun compactStatus(e: Engine?): String {
+        val parts = mutableListOf<String>()
+        if (e?.rtmp != null) parts += if (e.rtmp?.live == true) "AO VIVO" else "CONECTANDO"
+        if (e?.recorder != null) parts += "REC"
+        return "● " + parts.joinToString(" · ")
+    }
+
+    private fun pipAction(code: Int, a: String, icon: Int, title: String): RemoteAction {
+        val pi = PendingIntent.getBroadcast(
+            this, code, Intent(ACTION_PIP).setPackage(packageName).putExtra("a", a),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return RemoteAction(Icon.createWithResource(this, icon), title, title, pi)
+    }
+
     private fun pipParams(): PictureInPictureParams {
+        val e = engine
+        val rec = e?.recorder != null
+        val live = e?.rtmp != null
         val b = PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9))
+        b.setActions(listOf(
+            pipAction(10, "rec", if (rec) R.drawable.ic_stop else R.drawable.ic_rec, if (rec) "Parar gravação" else "Gravar"),
+            pipAction(11, "live", if (live) R.drawable.ic_live_stop else R.drawable.ic_live, if (live) "Encerrar transmissão" else "Transmitir"),
+        ))
         if (Build.VERSION.SDK_INT >= 31) {
             b.setAutoEnterEnabled(engine?.isEncoding == true)
             b.setSeamlessResizeEnabled(false)
@@ -364,6 +410,20 @@ class StudioActivity : AppCompatActivity() {
         } catch (e: Exception) {
             toast("Este aparelho não permite prévia flutuante.")
         }
+    }
+
+    /** Botão de transmissão da janelinha (sem diálogos). */
+    private fun pipLive() {
+        val e = engine ?: return
+        if (e.rtmp != null) {
+            e.stopStream()
+            releaseProjectionIfIdle()
+        } else {
+            val key = Prefs.key(this)
+            if (key.isEmpty()) { toast("Configure a chave do YouTube no app primeiro."); return }
+            withProjection { e.startStream(Prefs.server(this), key) }
+        }
+        poll.run()
     }
 
     override fun onUserLeaveHint() {
