@@ -1,0 +1,45 @@
+name: Gerar APK
+
+on:
+  push:
+    branches: [estudio-live]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Compilar
+        run: gradle assembleRelease --stacktrace --no-daemon
+
+      - name: Renomear APK
+        run: cp app/build/outputs/apk/release/app-release.apk EstudioLive.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EstudioLive
+          path: EstudioLive.apk
+
+      - name: Publicar na página de Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          gh release create "$TAG" EstudioLive.apk \
+            --title "Estúdio Live $TAG" \
+            --notes "Baixe o arquivo EstudioLive.apk abaixo e instale no tablet e no celular." \
+            --latest

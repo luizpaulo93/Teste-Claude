@@ -1,0 +1,127 @@
+package com.luizpaulo.estudiolive.studio
+
+import android.content.Context
+import com.luizpaulo.estudiolive.engine.Engine
+import com.luizpaulo.estudiolive.model.Layer
+import com.luizpaulo.estudiolive.model.Scene
+import com.luizpaulo.estudiolive.model.SceneStore
+import com.luizpaulo.estudiolive.model.newId
+import java.util.concurrent.CopyOnWriteArrayList
+
+/** Estado das cenas (sempre usado na thread principal). */
+object Studio {
+    private lateinit var store: SceneStore
+    private val listeners = CopyOnWriteArrayList<() -> Unit>()
+    var selectedId: String? = null
+        private set
+
+    var engine: Engine? = null
+        set(v) {
+            field = v
+            push(sources = true)
+        }
+
+    fun init(ctx: Context) {
+        if (!::store.isInitialized) store = SceneStore(ctx.applicationContext)
+    }
+
+    val scenes: List<Scene> get() = store.scenes
+    val currentIndex get() = store.current
+    fun current(): Scene = store.scenes[store.current]
+    fun allLayers(): List<Layer> = store.scenes.flatMap { it.layers }
+    fun selected(): Layer? = current().layers.firstOrNull { it.id == selectedId }
+
+    fun addListener(l: () -> Unit) = listeners.add(l)
+    fun removeListener(l: () -> Unit) = listeners.remove(l)
+
+    fun select(id: String?) {
+        if (id == selectedId) return
+        selectedId = id
+        commit(save = false)
+    }
+
+    fun selectScene(i: Int) {
+        if (i !in store.scenes.indices) return
+        store.current = i
+        selectedId = null
+        commit()
+    }
+
+    fun addScene() {
+        store.scenes += Scene(name = "Cena ${store.scenes.size + 1}")
+        store.current = store.scenes.size - 1
+        selectedId = null
+        commit()
+    }
+
+    fun duplicateScene(i: Int) {
+        val s = store.scenes[i]
+        store.scenes.add(i + 1, s.copy(id = newId(), name = s.name + " (cópia)", layers = s.layers.map { it.copy(id = newId()) }))
+        store.current = i + 1
+        commit()
+    }
+
+    fun renameScene(i: Int, name: String) {
+        store.scenes[i] = store.scenes[i].copy(name = name)
+        commit()
+    }
+
+    fun deleteScene(i: Int): Boolean {
+        if (store.scenes.size <= 1) return false
+        store.scenes.removeAt(i)
+        store.current = store.current.coerceIn(0, store.scenes.size - 1)
+        selectedId = null
+        commit(sources = true)
+        return true
+    }
+
+    private fun setLayers(list: List<Layer>) {
+        store.scenes[store.current] = current().copy(layers = list)
+    }
+
+    fun addLayer(l: Layer, atBottom: Boolean = false) {
+        setLayers(if (atBottom) listOf(l) + current().layers else current().layers + l)
+        selectedId = l.id
+        commit(sources = true)
+    }
+
+    fun updateLayer(id: String, save: Boolean = true, notify: Boolean = true, sources: Boolean = false, f: (Layer) -> Layer) {
+        setLayers(current().layers.map { if (it.id == id) f(it) else it })
+        commit(save, sources, notify)
+    }
+
+    fun removeLayer(id: String) {
+        setLayers(current().layers.filterNot { it.id == id })
+        if (selectedId == id) selectedId = null
+        commit(sources = true)
+    }
+
+    /** dir = +1 sobe (fica por cima), -1 desce. */
+    fun moveLayer(id: String, dir: Int) {
+        val list = current().layers.toMutableList()
+        val i = list.indexOfFirst { it.id == id }
+        val j = i + dir
+        if (i < 0 || j !in list.indices) return
+        val t = list[i]; list[i] = list[j]; list[j] = t
+        setLayers(list)
+        commit()
+    }
+
+    fun hitTest(x: Float, y: Float): Layer? = current().layers.lastOrNull { it.visible && it.contains(x, y) }
+
+    fun save() = commit()
+
+    private fun commit(save: Boolean = true, sources: Boolean = false, notify: Boolean = true) {
+        if (save) store.save()
+        push(sources)
+        if (notify) listeners.forEach { it() }
+    }
+
+    private fun push(sources: Boolean) {
+        val e = engine ?: return
+        if (!::store.isInitialized) return
+        e.program = current().layers
+        e.selectedId = selectedId
+        if (sources) e.syncSources(allLayers())
+    }
+}

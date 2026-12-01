@@ -1,0 +1,156 @@
+package com.luizpaulo.estudiolive.util
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.net.Uri
+import android.util.AttributeSet
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import java.net.Inet4Address
+import java.net.NetworkInterface
+
+object Prefs {
+    private fun p(c: Context) = c.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    fun resolution(c: Context) = p(c).getInt("res", 720)
+    fun setResolution(c: Context, v: Int) = p(c).edit().putInt("res", v).apply()
+    fun bitrateKbps(c: Context) = p(c).getInt("kbps", 4500)
+    fun setBitrateKbps(c: Context, v: Int) = p(c).edit().putInt("kbps", v).apply()
+    fun server(c: Context) = p(c).getString("server", "rtmp://a.rtmp.youtube.com/live2")!!
+    fun setServer(c: Context, v: String) = p(c).edit().putString("server", v).apply()
+    fun key(c: Context) = p(c).getString("key", "")!!
+    fun setKey(c: Context, v: String) = p(c).edit().putString("key", v).apply()
+    fun mic(c: Context) = p(c).getString("mic", "default")!!
+    fun setMic(c: Context, v: String) = p(c).edit().putString("mic", v).apply()
+    fun lastHost(c: Context) = p(c).getString("host", "")!!
+    fun setLastHost(c: Context, v: String) = p(c).edit().putString("host", v).apply()
+    fun camQuality(c: Context) = p(c).getInt("camq", 720)
+    fun setCamQuality(c: Context, v: Int) = p(c).edit().putInt("camq", v).apply()
+    fun camMic(c: Context) = p(c).getString("cammic", "default")!!
+    fun setCamMic(c: Context, v: String) = p(c).edit().putString("cammic", v).apply()
+}
+
+object Net {
+    fun localIps(): List<String> = try {
+        NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }
+            .filterIsInstance<Inet4Address>()
+            .mapNotNull { it.hostAddress }
+    } catch (e: Exception) {
+        emptyList()
+    }
+}
+
+object Mics {
+    /** Lista de microfones: (código, nome). */
+    fun list(c: Context): List<Pair<String, String>> {
+        val am = c.getSystemService(AudioManager::class.java)
+        val out = mutableListOf("default" to "Microfone do aparelho")
+        for (d in am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+            val label = when (d.type) {
+                AudioDeviceInfo.TYPE_BUILTIN_MIC -> null
+                AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Fone com fio"
+                AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> "USB: ${d.productName}"
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth: ${d.productName}"
+                AudioDeviceInfo.TYPE_TELEPHONY, AudioDeviceInfo.TYPE_REMOTE_SUBMIX, AudioDeviceInfo.TYPE_FM_TUNER -> null
+                else -> d.productName?.toString()
+            } ?: continue
+            out += "dev:${d.id}" to label
+        }
+        return out
+    }
+
+    fun device(c: Context, choice: String): AudioDeviceInfo? {
+        if (!choice.startsWith("dev:")) return null
+        val id = choice.removePrefix("dev:").toIntOrNull() ?: return null
+        val am = c.getSystemService(AudioManager::class.java)
+        return am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.id == id }
+    }
+}
+
+object TextRenderer {
+    fun render(text: String, size: Float, color: Int, bg: Int): Bitmap {
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = size
+            this.color = color
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            if (bg ushr 24 == 0) setShadowLayer(size * 0.08f, 0f, size * 0.04f, 0xAA000000.toInt())
+        }
+        val lines = (if (text.isEmpty()) " " else text).split("\n")
+        val pad = size * 0.35f
+        val lineH = p.fontSpacing
+        val w = (lines.maxOf { p.measureText(it) } + pad * 2).toInt().coerceAtLeast(2)
+        val h = (lineH * lines.size + pad * 2).toInt().coerceAtLeast(2)
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        if (bg ushr 24 != 0) {
+            val bp = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = bg }
+            c.drawRoundRect(RectF(0f, 0f, w.toFloat(), h.toFloat()), size * 0.25f, size * 0.25f, bp)
+        }
+        var y = pad - p.ascent()
+        for (line in lines) {
+            c.drawText(line, pad, y, p)
+            y += lineH
+        }
+        return bmp
+    }
+}
+
+object ImageLoader {
+    fun bounds(c: Context, uri: Uri): Pair<Int, Int> {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        c.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) }
+        return o.outWidth to o.outHeight
+    }
+
+    fun load(c: Context, uri: Uri, max: Int = 2048): Bitmap? = try {
+        val (w, h) = bounds(c, uri)
+        var sample = 1
+        while (w / sample > max || h / sample > max) sample *= 2
+        val o = BitmapFactory.Options().apply { inSampleSize = sample }
+        c.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) }
+    } catch (e: Exception) {
+        null
+    }
+}
+
+/** Mantém a proporção 16:9 dentro do espaço disponível. */
+class AspectFrameLayout @JvmOverloads constructor(c: Context, a: AttributeSet? = null) : FrameLayout(c, a) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        val h = MeasureSpec.getSize(heightMeasureSpec)
+        var tw = w
+        var th = w * 9 / 16
+        if (MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED && th > h) {
+            th = h
+            tw = h * 16 / 9
+        }
+        super.onMeasure(
+            MeasureSpec.makeMeasureSpec(tw, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(th, MeasureSpec.EXACTLY)
+        )
+    }
+}
+
+/** Rolagem horizontal com largura máxima. */
+class MaxHScrollView @JvmOverloads constructor(c: Context, a: AttributeSet? = null) : HorizontalScrollView(c, a) {
+    var maxWidthPx = (c.resources.displayMetrics.widthPixels * 0.38f).toInt()
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val size = MeasureSpec.getSize(widthMeasureSpec)
+        val limited = MeasureSpec.makeMeasureSpec(minOf(size, maxWidthPx), MeasureSpec.AT_MOST)
+        super.onMeasure(limited, heightMeasureSpec)
+    }
+}
+
+fun formatTime(ms: Long): String {
+    val s = ms / 1000
+    return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, (s / 60) % 60, s % 60)
+    else "%02d:%02d".format(s / 60, s % 60)
+}

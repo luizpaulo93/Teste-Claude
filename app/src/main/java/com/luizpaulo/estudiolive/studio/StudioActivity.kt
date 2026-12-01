@@ -1,0 +1,715 @@
+package com.luizpaulo.estudiolive.studio
+
+import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.SeekBar
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
+import com.luizpaulo.estudiolive.R
+import com.luizpaulo.estudiolive.engine.Engine
+import com.luizpaulo.estudiolive.engine.RemoteStatus
+import com.luizpaulo.estudiolive.model.Layer
+import com.luizpaulo.estudiolive.model.SourceType
+import com.luizpaulo.estudiolive.net.PhoneFinder
+import com.luizpaulo.estudiolive.util.ImageLoader
+import com.luizpaulo.estudiolive.util.Mics
+import com.luizpaulo.estudiolive.util.Prefs
+import com.luizpaulo.estudiolive.util.TextRenderer
+
+class StudioActivity : AppCompatActivity() {
+    private lateinit var preview: SurfaceView
+    private lateinit var bar: View
+    private lateinit var pill: TextView
+    private lateinit var sceneBar: LinearLayout
+    private lateinit var btnLive: MaterialButton
+    private lateinit var btnRec: MaterialButton
+    private val ui = Handler(Looper.getMainLooper())
+    private var engine: Engine? = null
+    private var holderSurface: SurfaceHolder? = null
+    private var surfW = 0
+    private var surfH = 0
+    private var clean = false
+    private var sourcesSheet: BottomSheetDialog? = null
+    private var sourcesBody: LinearLayout? = null
+    private var afterProjection: (() -> Unit)? = null
+    private var projectionFailed: (() -> Unit)? = null
+
+    private val listener: () -> Unit = { refresh() }
+
+    private val projectionLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        val data = r.data
+        if (r.resultCode == RESULT_OK && data != null) {
+            StudioService.instance?.onProjectionResult(r.resultCode, data)
+            val next = afterProjection
+            ui.postDelayed({ next?.invoke() }, 300)
+        } else {
+            projectionFailed?.invoke()
+        }
+        afterProjection = null
+        projectionFailed = null
+    }
+
+    private val imagePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) addImage(uri)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_studio)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        Studio.init(this)
+
+        preview = findViewById(R.id.preview)
+        bar = findViewById(R.id.bar)
+        pill = findViewById(R.id.pill)
+        sceneBar = findViewById(R.id.sceneBar)
+        btnLive = findViewById(R.id.btnLive)
+        btnRec = findViewById(R.id.btnRec)
+
+        preview.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(h: SurfaceHolder) {}
+            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {
+                holderSurface = h; surfW = w; surfH = hh
+                engine?.setPreview(h.surface, w, hh)
+            }
+
+            override fun surfaceDestroyed(h: SurfaceHolder) {
+                holderSurface = null
+                engine?.setPreview(null, 0, 0)
+            }
+        })
+        setupTouch()
+
+        findViewById<View>(R.id.btnSources).setOnClickListener { showSources() }
+        findViewById<View>(R.id.btnAudio).setOnClickListener { showAudio() }
+        findViewById<View>(R.id.btnSettings).setOnClickListener { showSettings() }
+        findViewById<View>(R.id.btnClean).setOnClickListener { setClean(true) }
+        btnRec.setOnClickListener { toggleRec() }
+        btnLive.setOnClickListener { toggleLive() }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (clean) { setClean(false); return }
+                val e = engine
+                if (e != null && e.isEncoding) {
+                    Toast.makeText(this@StudioActivity, "Continua rodando em segundo plano.", Toast.LENGTH_SHORT).show()
+                    moveTaskToBack(true)
+                } else {
+                    stopService(Intent(this@StudioActivity, StudioService::class.java))
+                    finish()
+                }
+            }
+        })
+
+        ContextCompat.startForegroundService(this, Intent(this, StudioService::class.java))
+        waitEngine()
+    }
+
+    private fun waitEngine() {
+        val svc = StudioService.instance
+        if (svc == null) { ui.postDelayed({ waitEngine() }, 60); return }
+        engine = svc.engine
+        holderSurface?.let { engine?.setPreview(it.surface, surfW, surfH) }
+        refresh()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        Studio.addListener(listener)
+        ui.post(poll)
+        refresh()
+    }
+
+    override fun onStop() {
+        Studio.removeListener(listener)
+        ui.removeCallbacks(poll)
+        super.onStop()
+    }
+
+    private val poll = object : Runnable {
+        override fun run() {
+            val e = engine
+            val st = e?.statusText()
+            pill.visibility = if (st != null && !clean) View.VISIBLE else View.GONE
+            pill.text = st ?: ""
+            val live = e?.rtmp != null
+            btnLive.text = if (live) "Encerrar" else "Ao vivo"
+            btnLive.backgroundTintList = ColorStateList.valueOf(if (live) Color.parseColor("#3A3D45") else Color.parseColor("#FF4D4F"))
+            btnRec.setIconResource(if (e?.recorder != null) R.drawable.ic_stop else R.drawable.ic_rec)
+            if (StudioService.instance == null && engine != null) { finish(); return }
+            ui.postDelayed(this, 500)
+        }
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    // ---------- Cenas ----------
+
+    private fun refresh() {
+        sceneBar.removeAllViews()
+        Studio.scenes.forEachIndexed { i, sc ->
+            val b = MaterialButton(this)
+            b.text = sc.name
+            b.isAllCaps = false
+            b.textSize = 13f
+            b.insetTop = 0; b.insetBottom = 0
+            b.minHeight = dp(36); b.minimumHeight = dp(36)
+            b.cornerRadius = dp(18)
+            b.setPadding(dp(14), 0, dp(14), 0)
+            val sel = i == Studio.currentIndex
+            b.backgroundTintList = ColorStateList.valueOf(if (sel) Color.WHITE else Color.parseColor("#2A2D35"))
+            b.setTextColor(if (sel) Color.BLACK else Color.parseColor("#EDEDED"))
+            b.setOnClickListener { Studio.selectScene(i) }
+            b.setOnLongClickListener { sceneMenu(i); true }
+            sceneBar.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { marginEnd = dp(6) })
+        }
+        val add = MaterialButton(this, null, com.google.android.material.R.attr.materialIconButtonStyle)
+        add.setIconResource(R.drawable.ic_add)
+        add.iconTint = ColorStateList.valueOf(Color.parseColor("#EDEDED"))
+        add.contentDescription = "Nova cena"
+        add.setOnClickListener { Studio.addScene() }
+        sceneBar.addView(add)
+        if (sourcesSheet?.isShowing == true) fillSources()
+    }
+
+    private fun sceneMenu(i: Int) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(Studio.scenes[i].name)
+            .setItems(arrayOf("Renomear", "Duplicar", "Excluir")) { _, w ->
+                when (w) {
+                    0 -> prompt("Nome da cena", Studio.scenes[i].name) { Studio.renameScene(i, it) }
+                    1 -> Studio.duplicateScene(i)
+                    2 -> if (!Studio.deleteScene(i)) toast("É preciso ter pelo menos uma cena.")
+                }
+            }.show()
+    }
+
+    private fun prompt(title: String, value: String, ok: (String) -> Unit) {
+        val e = EditText(this).apply { setText(value); setSelection(value.length) }
+        val box = LinearLayout(this).apply { setPadding(dp(22), dp(8), dp(22), 0); addView(e, LinearLayout.LayoutParams(-1, -2)) }
+        MaterialAlertDialogBuilder(this).setTitle(title).setView(box)
+            .setPositiveButton("OK") { _, _ -> val t = e.text.toString().trim(); if (t.isNotEmpty()) ok(t) }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
+    // ---------- Toque na prévia: selecionar, mover, redimensionar ----------
+
+    private var dragId: String? = null
+    private var lastX = 0f
+    private var lastY = 0f
+    private var scaling = false
+    private var moved = false
+
+    private fun setupTouch() {
+        val scale = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+                scaling = true
+                return Studio.selected() != null
+            }
+
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                val sel = Studio.selected() ?: return false
+                val f = d.scaleFactor
+                Studio.updateLayer(sel.id, save = false, notify = false) {
+                    val nw = (it.w * f).coerceIn(0.05f, 3f)
+                    val nh = (it.h * f).coerceIn(0.05f, 3f)
+                    val cx = it.x + it.w / 2
+                    val cy = it.y + it.h / 2
+                    it.copy(x = cx - nw / 2, y = cy - nh / 2, w = nw, h = nh)
+                }
+                moved = true
+                return true
+            }
+        })
+        val gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (clean) { setClean(false); return true }
+                Studio.selected()?.let { toggleFull(it) }
+                return true
+            }
+        })
+        preview.setOnTouchListener { v, e ->
+            gestures.onTouchEvent(e)
+            if (clean) return@setOnTouchListener true
+            scale.onTouchEvent(e)
+            val nx = e.x / v.width
+            val ny = e.y / v.height
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    scaling = false; moved = false
+                    val hit = Studio.hitTest(nx, ny)
+                    Studio.select(hit?.id)
+                    dragId = hit?.id
+                    lastX = nx; lastY = ny
+                }
+                MotionEvent.ACTION_MOVE -> if (!scaling && e.pointerCount == 1) {
+                    val id = dragId
+                    if (id != null) {
+                        val dx = nx - lastX
+                        val dy = ny - lastY
+                        Studio.updateLayer(id, save = false, notify = false) { snap(it.copy(x = it.x + dx, y = it.y + dy), dx, dy) }
+                        moved = true
+                    }
+                    lastX = nx; lastY = ny
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (moved) Studio.save()
+                    dragId = null
+                }
+            }
+            true
+        }
+    }
+
+    /** Ímã suave nas bordas da tela. */
+    private fun snap(l: Layer, dx: Float, dy: Float): Layer {
+        val t = 0.012f
+        var x = l.x
+        var y = l.y
+        if (kotlin.math.abs(x) < t && dx != 0f) x = 0f
+        if (kotlin.math.abs(x + l.w - 1f) < t && dx != 0f) x = 1f - l.w
+        if (kotlin.math.abs(y) < t && dy != 0f) y = 0f
+        if (kotlin.math.abs(y + l.h - 1f) < t && dy != 0f) y = 1f - l.h
+        return l.copy(x = x, y = y)
+    }
+
+    private fun toggleFull(l: Layer) {
+        val isFull = l.x == 0f && l.y == 0f && l.w == 1f && l.h == 1f
+        Studio.updateLayer(l.id) {
+            if (isFull) it.copy(x = 0.6f, y = 0.6f, w = 0.36f, h = 0.36f) else it.copy(x = 0f, y = 0f, w = 1f, h = 1f)
+        }
+    }
+
+    // ---------- Tela limpa (para o Meet) ----------
+
+    private fun setClean(on: Boolean) {
+        clean = on
+        engine?.showSelection = !on
+        bar.visibility = if (on) View.GONE else View.VISIBLE
+        val c = WindowCompat.getInsetsController(window, window.decorView)
+        if (on) {
+            c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            c.hide(WindowInsetsCompat.Type.systemBars())
+            toast("Toque duas vezes para voltar")
+        } else {
+            c.show(WindowInsetsCompat.Type.systemBars())
+        }
+        poll.run()
+    }
+
+    // ---------- Fontes ----------
+
+    private fun showSources() {
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(8), dp(18), dp(24)) }
+        val sheet = BottomSheetDialog(this)
+        sheet.setContentView(android.widget.ScrollView(this).apply { addView(body) })
+        sheet.window?.setDimAmount(0f)
+        sourcesSheet = sheet
+        sourcesBody = body
+        fillSources()
+        sheet.setOnDismissListener { sourcesSheet = null; sourcesBody = null }
+        sheet.show()
+    }
+
+    private fun fillSources() {
+        val body = sourcesBody ?: return
+        body.removeAllViews()
+        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        header.addView(TextView(this).apply {
+            text = Studio.current().name
+            textSize = 17f
+            setTextColor(Color.WHITE)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(MaterialButton(this).apply {
+            text = "Adicionar"
+            setIconResource(R.drawable.ic_add)
+            isAllCaps = false
+            setOnClickListener { addSourceMenu() }
+        })
+        body.addView(header)
+
+        val layers = Studio.current().layers.asReversed()
+        if (layers.isEmpty()) {
+            body.addView(TextView(this).apply {
+                text = "Nenhuma fonte nesta cena."
+                setTextColor(Color.parseColor("#9A9DA6"))
+                setPadding(0, dp(16), 0, dp(8))
+            })
+        }
+        for (l in layers) {
+            val sel = l.id == Studio.selectedId
+            val row = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(4), dp(4), dp(4))
+                setBackgroundResource(if (sel) R.drawable.row_sel else R.drawable.row_bg)
+                setOnClickListener { Studio.select(if (sel) null else l.id) }
+            }
+            row.addView(TextView(this).apply {
+                text = label(l)
+                setTextColor(if (l.visible) Color.WHITE else Color.parseColor("#777A82"))
+                textSize = 15f
+                maxLines = 1
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(MaterialButton(this, null, com.google.android.material.R.attr.materialIconButtonStyle).apply {
+                setIconResource(if (l.visible) R.drawable.ic_eye else R.drawable.ic_eye_off)
+                iconTint = ColorStateList.valueOf(Color.parseColor("#EDEDED"))
+                setOnClickListener { Studio.updateLayer(l.id) { it.copy(visible = !it.visible) } }
+            })
+            body.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            if (sel) body.addView(layerActions(l))
+        }
+    }
+
+    private fun label(l: Layer): String = when (l.type) {
+        SourceType.REMOTE_CAMERA -> l.name + if (RemoteStatus.connected[l.param] == true) "" else "  (aguardando)"
+        else -> l.name
+    }
+
+    private fun layerActions(l: Layer): View {
+        val row = LinearLayout(this).apply { setPadding(0, dp(4), 0, 0) }
+        fun act(t: String, f: () -> Unit) {
+            row.addView(MaterialButton(this, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
+                text = t; isAllCaps = false; textSize = 13f
+                minWidth = 0; minimumWidth = 0
+                setPadding(dp(10), 0, dp(10), 0)
+                setOnClickListener { f() }
+            })
+        }
+        act("Subir") { Studio.moveLayer(l.id, 1) }
+        act("Descer") { Studio.moveLayer(l.id, -1) }
+        act("Tela toda") { toggleFull(l) }
+        act("Girar") { Studio.updateLayer(l.id) { it.copy(rotation = (it.rotation + 90) % 360) } }
+        act("Espelhar") { Studio.updateLayer(l.id) { it.copy(mirror = !it.mirror) } }
+        act(if (l.fill) "Esticar" else "Recortar") { Studio.updateLayer(l.id) { it.copy(fill = !it.fill) } }
+        if (l.type == SourceType.TEXT) act("Editar") { textDialog(l) }
+        if (l.type == SourceType.REMOTE_CAMERA) act("IP") { remoteDialog(l) }
+        act("Remover") { Studio.removeLayer(l.id) }
+        return android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row) }
+    }
+
+    private fun defaultRect(): FloatArray =
+        if (Studio.current().layers.none { it.visible }) floatArrayOf(0f, 0f, 1f, 1f)
+        else floatArrayOf(0.62f, 0.6f, 0.35f, 0.35f)
+
+    private fun addSourceMenu() {
+        val items = arrayOf("Tela do tablet", "Câmera do celular", "Câmera do tablet", "Imagem", "Texto", "Cor de fundo")
+        MaterialAlertDialogBuilder(this).setTitle("Adicionar fonte").setItems(items) { _, w ->
+            when (w) {
+                0 -> addScreen()
+                1 -> remoteDialog(null)
+                2 -> localCameraDialog()
+                3 -> imagePicker.launch(arrayOf("image/*"))
+                4 -> textDialog(null)
+                5 -> colorDialog()
+            }
+        }.show()
+    }
+
+    private fun requestProjection(then: () -> Unit, failed: () -> Unit = {}) {
+        if (engine?.projection != null) { then(); return }
+        afterProjection = then
+        projectionFailed = failed
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
+    private fun addScreen() {
+        requestProjection({
+            Studio.addLayer(Layer(type = SourceType.SCREEN, name = "Tela do tablet", x = 0f, y = 0f, w = 1f, h = 1f), atBottom = true)
+        })
+    }
+
+    private fun remoteDialog(existing: Layer?) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(8), dp(22), 0) }
+        val ip = EditText(this).apply {
+            hint = "IP do celular"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(existing?.param ?: Prefs.lastHost(this@StudioActivity))
+        }
+        val found = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val searching = TextView(this).apply {
+            text = "Procurando celulares na rede…"
+            setTextColor(Color.parseColor("#9A9DA6"))
+            setPadding(0, dp(12), 0, dp(4))
+        }
+        box.addView(searching)
+        box.addView(found)
+        box.addView(ip, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        val seen = HashSet<String>()
+        val finder = PhoneFinder(this) { name, host ->
+            if (seen.add(host)) {
+                searching.text = "Encontrados:"
+                found.addView(MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                    text = "$name  ·  $host"; isAllCaps = false
+                    setOnClickListener { ip.setText(host) }
+                })
+            }
+        }
+        finder.start()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Câmera do celular")
+            .setView(box)
+            .setPositiveButton(if (existing == null) "Adicionar" else "Salvar") { _, _ ->
+                val host = ip.text.toString().trim()
+                if (host.isEmpty()) return@setPositiveButton
+                Prefs.setLastHost(this, host)
+                if (existing == null) {
+                    val r = defaultRect()
+                    Studio.addLayer(Layer(type = SourceType.REMOTE_CAMERA, name = "Celular", param = host, x = r[0], y = r[1], w = r[2], h = r[3]))
+                } else {
+                    Studio.updateLayer(existing.id, sources = true) { it.copy(param = host) }
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .setOnDismissListener { finder.stop() }
+            .show()
+    }
+
+    private fun localCameraDialog() {
+        val cm = getSystemService(CameraManager::class.java)
+        val ids = try { cm.cameraIdList.toList() } catch (e: Exception) { emptyList() }
+        if (ids.isEmpty()) { toast("Nenhuma câmera encontrada."); return }
+        val labels = ids.map { id ->
+            when (cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)) {
+                CameraCharacteristics.LENS_FACING_FRONT -> "Frontal"
+                CameraCharacteristics.LENS_FACING_BACK -> "Traseira"
+                else -> "Externa"
+            } + " ($id)"
+        }
+        MaterialAlertDialogBuilder(this).setTitle("Câmera do tablet").setItems(labels.toTypedArray()) { _, w ->
+            val r = defaultRect()
+            Studio.addLayer(Layer(type = SourceType.LOCAL_CAMERA, name = "Câmera " + labels[w].substringBefore(" ("), param = ids[w], x = r[0], y = r[1], w = r[2], h = r[3]))
+        }.show()
+    }
+
+    private fun addImage(uri: Uri) {
+        try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+        val (iw, ih) = try { ImageLoader.bounds(this, uri) } catch (e: Exception) { 0 to 0 }
+        if (iw <= 0 || ih <= 0) { toast("Não consegui abrir a imagem."); return }
+        val w = 0.4f
+        val h = (w * 16f / 9f * ih / iw).coerceAtMost(1f)
+        Studio.addLayer(Layer(type = SourceType.IMAGE, name = "Imagem", param = uri.toString(), x = 0.05f, y = 0.05f, w = w, h = h, fill = false))
+    }
+
+    private val textColors = listOf("Branco" to Color.WHITE, "Preto" to Color.BLACK, "Amarelo" to Color.parseColor("#FFD54F"), "Vermelho" to Color.parseColor("#FF5252"))
+    private val textSizes = listOf("Pequeno" to 40f, "Médio" to 64f, "Grande" to 96f, "Enorme" to 140f)
+
+    private fun textDialog(existing: Layer?) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(8), dp(22), 0) }
+        val input = EditText(this).apply {
+            hint = "Texto"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            setText(existing?.text ?: "")
+        }
+        val size = Spinner(this).apply {
+            adapter = ArrayAdapter(this@StudioActivity, android.R.layout.simple_spinner_dropdown_item, textSizes.map { it.first })
+            setSelection(textSizes.indexOfFirst { it.second == (existing?.textSize ?: 64f) }.coerceAtLeast(0))
+        }
+        val color = Spinner(this).apply {
+            adapter = ArrayAdapter(this@StudioActivity, android.R.layout.simple_spinner_dropdown_item, textColors.map { it.first })
+            setSelection(textColors.indexOfFirst { it.second == (existing?.color ?: Color.WHITE) }.coerceAtLeast(0))
+        }
+        val bg = MaterialSwitch(this).apply { text = "Fundo escuro"; isChecked = (existing?.bgColor ?: 0) != 0 }
+        box.addView(input)
+        box.addView(size)
+        box.addView(color)
+        box.addView(bg)
+        MaterialAlertDialogBuilder(this).setTitle("Texto").setView(box)
+            .setPositiveButton("OK") { _, _ ->
+                val t = input.text.toString()
+                if (t.isBlank()) return@setPositiveButton
+                val ts = textSizes[size.selectedItemPosition].second
+                val c = textColors[color.selectedItemPosition].second
+                val b = if (bg.isChecked) 0xB3000000.toInt() else 0
+                val bmp = TextRenderer.render(t, ts, c, b)
+                val w = bmp.width / 1280f
+                val h = bmp.height / 720f
+                bmp.recycle()
+                if (existing == null) {
+                    Studio.addLayer(Layer(type = SourceType.TEXT, name = "Texto: " + t.lines().first().take(18), text = t, textSize = ts, color = c, bgColor = b, x = 0.05f, y = 0.8f, w = w, h = h, fill = false))
+                } else {
+                    Studio.updateLayer(existing.id, sources = true) {
+                        it.copy(name = "Texto: " + t.lines().first().take(18), text = t, textSize = ts, color = c, bgColor = b, w = w, h = h)
+                    }
+                }
+            }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
+    private fun colorDialog() {
+        val colors = listOf("Preto" to Color.BLACK, "Branco" to Color.WHITE, "Grafite" to Color.parseColor("#1F2228"),
+            "Azul" to Color.parseColor("#0D2A4A"), "Verde (chroma)" to Color.parseColor("#00B140"))
+        MaterialAlertDialogBuilder(this).setTitle("Cor de fundo").setItems(colors.map { it.first }.toTypedArray()) { _, w ->
+            Studio.addLayer(Layer(type = SourceType.COLOR, name = "Cor: ${colors[w].first}", color = colors[w].second), atBottom = true)
+        }.show()
+    }
+
+    // ---------- Áudio ----------
+
+    private fun showAudio() {
+        val e = engine ?: return
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(12), dp(22), dp(28)) }
+
+        fun title(t: String) = TextView(this).apply { text = t; textSize = 15f; setTextColor(Color.WHITE); setPadding(0, dp(12), 0, dp(6)) }
+        fun meter() = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressTintList = ColorStateList.valueOf(Color.parseColor("#4ADE80"))
+        }
+        fun volume(initial: Float, set: (Float) -> Unit) = SeekBar(this).apply {
+            max = 200; progress = (initial * 100).toInt()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar, p: Int, u: Boolean) { set(p / 100f) }
+                override fun onStartTrackingTouch(s: SeekBar) {}
+                override fun onStopTrackingTouch(s: SeekBar) {}
+            })
+        }
+
+        val options = Mics.list(this).toMutableList()
+        Studio.allLayers().filter { it.type == SourceType.REMOTE_CAMERA }.map { it.param }.distinct().forEach {
+            options += "remote:$it" to "Celular ($it)"
+        }
+        options += "none" to "Sem microfone"
+        val spinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@StudioActivity, android.R.layout.simple_spinner_dropdown_item, options.map { it.second })
+            setSelection(options.indexOfFirst { it.first == e.audio.micChoice }.coerceAtLeast(0), false)
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    val c = options[pos].first
+                    if (c != e.audio.micChoice) { e.audio.setMic(c); Prefs.setMic(this@StudioActivity, c) }
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        val micMeter = meter()
+        val sysMeter = meter()
+        val sys = MaterialSwitch(this).apply {
+            text = "Som do tablet (vídeos, jogos, apps)"
+            isChecked = e.audio.systemEnabled
+            setOnCheckedChangeListener { b, on ->
+                if (!on) { e.audio.setSystem(null); return@setOnCheckedChangeListener }
+                if (Build.VERSION.SDK_INT < 29) { toast("Precisa de Android 10 ou mais novo."); b.isChecked = false; return@setOnCheckedChangeListener }
+                requestProjection({ e.audio.setSystem(e.projection) }, { b.isChecked = false })
+            }
+        }
+
+        body.addView(title("Microfone"))
+        body.addView(spinner)
+        body.addView(micMeter, LinearLayout.LayoutParams(-1, dp(6)).apply { topMargin = dp(10) })
+        body.addView(volume(e.audio.micGain) { e.audio.micGain = it })
+        body.addView(sys, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
+        body.addView(sysMeter, LinearLayout.LayoutParams(-1, dp(6)).apply { topMargin = dp(10) })
+        body.addView(volume(e.audio.sysGain) { e.audio.sysGain = it })
+
+        val sheet = BottomSheetDialog(this)
+        sheet.setContentView(android.widget.ScrollView(this).apply { addView(body) })
+        sheet.window?.setDimAmount(0f)
+        val meters = object : Runnable {
+            override fun run() {
+                micMeter.progress = (e.audio.micLevel * 100).toInt()
+                sysMeter.progress = (e.audio.sysLevel * 100).toInt()
+                ui.postDelayed(this, 80)
+            }
+        }
+        sheet.setOnShowListener { ui.post(meters) }
+        sheet.setOnDismissListener { ui.removeCallbacks(meters) }
+        sheet.show()
+    }
+
+    // ---------- Ajustes de transmissão ----------
+
+    private fun showSettings(startAfter: Boolean = false) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(8), dp(22), 0) }
+        val res = MaterialButtonToggleGroup(this).apply { isSingleSelection = true; isSelectionRequired = true }
+        val b720 = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply { id = View.generateViewId(); text = "720p" }
+        val b1080 = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply { id = View.generateViewId(); text = "1080p" }
+        res.addView(b720); res.addView(b1080)
+        res.check(if (Prefs.resolution(this) >= 1080) b1080.id else b720.id)
+        val kbps = EditText(this).apply { hint = "Qualidade (kbps)"; inputType = InputType.TYPE_CLASS_NUMBER; setText(Prefs.bitrateKbps(this@StudioActivity).toString()) }
+        val server = EditText(this).apply { hint = "Servidor"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI; setText(Prefs.server(this@StudioActivity)) }
+        val key = EditText(this).apply { hint = "Chave de transmissão do YouTube"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD; setText(Prefs.key(this@StudioActivity)) }
+        box.addView(res)
+        box.addView(kbps)
+        box.addView(server)
+        box.addView(key)
+        MaterialAlertDialogBuilder(this).setTitle("Transmissão").setView(box)
+            .setPositiveButton("Salvar") { _, _ ->
+                val r = if (res.checkedButtonId == b1080.id) 1080 else 720
+                Prefs.setResolution(this, r)
+                Prefs.setBitrateKbps(this, kbps.text.toString().toIntOrNull()?.coerceIn(500, 20000) ?: 4500)
+                Prefs.setServer(this, server.text.toString().trim().ifEmpty { "rtmp://a.rtmp.youtube.com/live2" })
+                Prefs.setKey(this, key.text.toString().trim())
+                val e = engine
+                if (e != null) {
+                    if (e.isEncoding && (r == 720) != (e.canvasH == 720)) toast("A resolução muda quando parar de transmitir/gravar.")
+                    e.setResolution(r)
+                }
+                if (startAfter && Prefs.key(this).isNotEmpty()) toggleLive()
+            }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
+    // ---------- Transmitir e gravar ----------
+
+    private fun toggleLive() {
+        val e = engine ?: return
+        if (e.rtmp != null) {
+            MaterialAlertDialogBuilder(this).setTitle("Encerrar transmissão?")
+                .setPositiveButton("Encerrar") { _, _ -> e.stopStream(); poll.run() }
+                .setNegativeButton("Continuar", null).show()
+            return
+        }
+        val key = Prefs.key(this)
+        if (key.isEmpty()) { showSettings(startAfter = true); return }
+        e.startStream(Prefs.server(this), key)
+        poll.run()
+    }
+
+    private fun toggleRec() {
+        val e = engine ?: return
+        if (e.recorder != null) {
+            e.stopRecording()
+            toast("Vídeo salvo em Filmes/EstudioLive")
+        } else if (!e.startRecording()) {
+            toast("Não foi possível iniciar a gravação.")
+        }
+        poll.run()
+    }
+}

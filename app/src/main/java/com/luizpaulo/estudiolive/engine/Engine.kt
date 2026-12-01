@@ -1,0 +1,417 @@
+package com.luizpaulo.estudiolive.engine
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.MediaFormat
+import android.media.projection.MediaProjection
+import android.net.Uri
+import android.opengl.EGL14
+import android.opengl.EGLSurface
+import android.opengl.GLES20
+import android.opengl.Matrix
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.Display
+import android.view.Surface
+import com.luizpaulo.estudiolive.model.Layer
+import com.luizpaulo.estudiolive.model.SourceType
+import com.luizpaulo.estudiolive.util.ImageLoader
+import com.luizpaulo.estudiolive.util.Prefs
+import com.luizpaulo.estudiolive.util.TextRenderer
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Coração do estúdio: compõe as cenas em OpenGL, mostra a prévia,
+ * codifica (H.264 + AAC) e entrega para transmissão e gravação.
+ */
+class Engine(private val ctx: Context) {
+    private val glThread = HandlerThread("estudio-gl").apply { start() }
+    private val gl = Handler(glThread.looper)
+    private lateinit var egl: EglCore
+    private lateinit var renderer: Renderer
+    private var pbuffer: EGLSurface = EGL14.EGL_NO_SURFACE
+    private val sources = HashMap<String, Source>()
+
+    @Volatile var program: List<Layer> = emptyList()
+    @Volatile var selectedId: String? = null
+    @Volatile var showSelection = true
+    @Volatile var canvasW = 1280; private set
+    @Volatile var canvasH = 720; private set
+
+    private var preview: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var previewSurface: Surface? = null
+    private var previewW = 0
+    private var previewH = 0
+    private var encSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    @Volatile private var running = true
+
+    val audio = AudioMixer(ctx)
+    @Volatile var projection: MediaProjection? = null; private set
+    @Volatile var virtualDisplay: VirtualDisplay? = null; private set
+
+    private var videoEnc: VideoEncoder? = null
+    private var audioEnc: AudioEncoder? = null
+    @Volatile var videoFormat: MediaFormat? = null
+    @Volatile var audioFormat: MediaFormat? = null
+    private val sinks = CopyOnWriteArrayList<MediaSink>()
+    @Volatile var rtmp: RtmpOutput? = null; private set
+    @Volatile var recorder: Mp4Output? = null; private set
+
+    private val tmpM = FloatArray(16)
+    private val outM = FloatArray(16)
+    private var nextFrameNs = 0L
+    private val frame = Runnable { drawFrame() }
+
+    init {
+        setResolution(Prefs.resolution(ctx))
+        gl.post {
+            egl = EglCore()
+            pbuffer = egl.pbuffer()
+            egl.makeCurrent(pbuffer)
+            renderer = Renderer()
+            gl.post(frame)
+        }
+        audio.start()
+        audio.setMic(Prefs.mic(ctx))
+    }
+
+    val isEncoding get() = videoEnc != null
+
+    fun setResolution(h: Int) {
+        if (isEncoding) return
+        canvasH = if (h >= 1080) 1080 else 720
+        canvasW = canvasH * 16 / 9
+    }
+
+    // ---------- Fontes ----------
+
+    fun syncSources(all: List<Layer>) {
+        gl.post {
+            val need = LinkedHashMap<String, Layer>()
+            for (l in all) need.putIfAbsent(l.sourceKey, l)
+            val gone = sources.keys - need.keys
+            for (k in gone) sources.remove(k)?.let { s -> try { s.release() } catch (_: Exception) {} }
+            for ((k, l) in need) {
+                if (k in sources) continue
+                val s = createSource(l) ?: continue
+                try { s.start() } catch (e: Exception) { Log.e(TAG, "fonte $k", e) }
+                sources[k] = s
+            }
+        }
+    }
+
+    private fun createSource(l: Layer): Source? = when (l.type) {
+        SourceType.SCREEN -> ScreenSource(this)
+        SourceType.REMOTE_CAMERA -> RemoteCameraSource(l.param)
+        SourceType.LOCAL_CAMERA -> LocalCameraSource(ctx, l.param)
+        SourceType.IMAGE -> BitmapSource(l.sourceKey) { ImageLoader.load(ctx, Uri.parse(l.param)) }
+        SourceType.TEXT -> BitmapSource(l.sourceKey) { TextRenderer.render(l.text, l.textSize, l.color, l.bgColor) }
+        SourceType.COLOR -> BitmapSource(l.sourceKey) {
+            Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888).apply { eraseColor(l.color) }
+        }
+    }
+
+    // ---------- Captura de tela ----------
+
+    fun screenSize(): Pair<Int, Int> {
+        val dm = DisplayMetrics()
+        val d = ctx.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        @Suppress("DEPRECATION")
+        d.getRealMetrics(dm)
+        val w = dm.widthPixels
+        val h = dm.heightPixels
+        val scale = min(1f, 1920f / max(w, h))
+        return ((w * scale).toInt() and 1.inv()) to ((h * scale).toInt() and 1.inv())
+    }
+
+    fun setProjection(mp: MediaProjection) {
+        gl.post {
+            virtualDisplay?.release()
+            projection = mp
+            val (w, h) = screenSize()
+            virtualDisplay = try {
+                mp.createVirtualDisplay(
+                    "EstudioLive", w, h, ctx.resources.displayMetrics.densityDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, null
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "virtual display", e); null
+            }
+            (sources["screen"] as? ScreenSource)?.attach()
+        }
+    }
+
+    fun onProjectionStopped() {
+        gl.post {
+            (sources["screen"] as? ScreenSource)?.detach()
+            try { virtualDisplay?.release() } catch (_: Exception) {}
+            virtualDisplay = null
+            projection = null
+        }
+        audio.setSystem(null)
+    }
+
+    fun onDisplayChanged() {
+        gl.post {
+            val vd = virtualDisplay ?: return@post
+            val (w, h) = screenSize()
+            try {
+                vd.resize(w, h, ctx.resources.displayMetrics.densityDpi)
+                (sources["screen"] as? ScreenSource)?.resize(w, h)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    // ---------- Prévia ----------
+
+    fun setPreview(surface: Surface?, w: Int, h: Int) {
+        val latch = CountDownLatch(1)
+        gl.post {
+            try {
+                if (surface !== previewSurface) {
+                    if (preview != EGL14.EGL_NO_SURFACE) {
+                        egl.makeCurrent(pbuffer)
+                        egl.destroy(preview)
+                        preview = EGL14.EGL_NO_SURFACE
+                    }
+                    previewSurface = surface
+                    if (surface != null && surface.isValid) preview = egl.window(surface)
+                }
+                previewW = w; previewH = h
+            } catch (e: Exception) {
+                Log.e(TAG, "preview", e)
+                preview = EGL14.EGL_NO_SURFACE
+            }
+            latch.countDown()
+        }
+        latch.await(2, TimeUnit.SECONDS)
+    }
+
+    // ---------- Desenho ----------
+
+    private fun drawFrame() {
+        if (!running) return
+        val now = System.nanoTime()
+        try {
+            render(now)
+        } catch (e: Exception) {
+            Log.e(TAG, "render", e)
+        }
+        val period = 1_000_000_000L / FPS
+        if (nextFrameNs == 0L || now - nextFrameNs > period * 4) nextFrameNs = now
+        nextFrameNs += period
+        val delay = max(0L, (nextFrameNs - System.nanoTime()) / 1_000_000)
+        gl.postDelayed(frame, delay)
+    }
+
+    private fun render(now: Long) {
+        egl.makeCurrent(pbuffer)
+        for (s in sources.values) s.update()
+        val layers = program
+        if (encSurface != EGL14.EGL_NO_SURFACE) {
+            egl.makeCurrent(encSurface)
+            GLES20.glViewport(0, 0, canvasW, canvasH)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            drawScene(layers, false, canvasW.toFloat(), canvasH.toFloat())
+            egl.setTime(encSurface, now)
+            egl.swap(encSurface)
+        }
+        if (preview != EGL14.EGL_NO_SURFACE && previewW > 0 && previewH > 0) {
+            egl.makeCurrent(preview)
+            GLES20.glViewport(0, 0, previewW, previewH)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            var vw = previewW
+            var vh = previewW * canvasH / canvasW
+            if (vh > previewH) { vh = previewH; vw = previewH * canvasW / canvasH }
+            GLES20.glViewport((previewW - vw) / 2, (previewH - vh) / 2, vw, vh)
+            drawScene(layers, showSelection, vw.toFloat(), vh.toFloat())
+            egl.swap(preview)
+        }
+    }
+
+    private fun drawScene(layers: List<Layer>, selection: Boolean, vpW: Float, vpH: Float) {
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        for (l in layers) {
+            if (!l.visible) continue
+            val s = sources[l.sourceKey] ?: continue
+            if (!s.ready) continue
+            texMatrix(l, s)
+            val o = l.opacity
+            renderer.draw(s.isOes, s.texId, l.x, l.y, l.w, l.h, outM, o, o, o, o)
+        }
+        if (selection) {
+            val sel = layers.firstOrNull { it.id == selectedId && it.visible }
+            if (sel != null) {
+                val tx = 3f / vpW
+                val ty = 3f / vpH
+                val r = 1f; val g = 0.42f; val b = 0.43f
+                renderer.solid(sel.x, sel.y, sel.w, ty, r, g, b, 1f)
+                renderer.solid(sel.x, sel.y + sel.h - ty, sel.w, ty, r, g, b, 1f)
+                renderer.solid(sel.x, sel.y, tx, sel.h, r, g, b, 1f)
+                renderer.solid(sel.x + sel.w - tx, sel.y, tx, sel.h, r, g, b, 1f)
+            }
+        }
+        GLES20.glDisable(GLES20.GL_BLEND)
+    }
+
+    /** Calcula giro, espelho e recorte (preencher) para a camada. */
+    private fun texMatrix(l: Layer, s: Source) {
+        val rot = (((s.baseRotation + l.rotation) % 360) + 360) % 360
+        val mirror = l.mirror xor s.baseMirror
+        var cw = s.width.toFloat()
+        var ch = s.height.toFloat()
+        if (rot % 180 == 90) { val t = cw; cw = ch; ch = t }
+        var sx = 1f
+        var sy = 1f
+        if (l.fill && cw > 0 && ch > 0 && l.w > 0 && l.h > 0) {
+            val ra = (l.w * canvasW) / (l.h * canvasH)
+            val ca = cw / ch
+            if (ca > ra) sx = ra / ca else sy = ca / ra
+        }
+        Matrix.setIdentityM(tmpM, 0)
+        Matrix.translateM(tmpM, 0, 0.5f, 0.5f, 0f)
+        Matrix.rotateM(tmpM, 0, rot.toFloat(), 0f, 0f, 1f)
+        Matrix.scaleM(tmpM, 0, sx, sy, 1f)
+        if (mirror) Matrix.scaleM(tmpM, 0, -1f, 1f, 1f)
+        Matrix.translateM(tmpM, 0, -0.5f, -0.5f, 0f)
+        Matrix.multiplyMM(outM, 0, s.texMatrix, 0, tmpM, 0)
+    }
+
+    // ---------- Codificação e saídas ----------
+
+    fun requestKeyFrame() {
+        videoEnc?.requestKeyFrame()
+    }
+
+    @Synchronized
+    private fun addSink(s: MediaSink) {
+        sinks.add(s)
+        if (videoEnc == null) startEncoders() else requestKeyFrame()
+    }
+
+    @Synchronized
+    private fun removeSink(s: MediaSink) {
+        sinks.remove(s)
+        if (sinks.isEmpty()) stopEncoders()
+    }
+
+    private fun startEncoders() {
+        val kbps = Prefs.bitrateKbps(ctx)
+        val ve = VideoEncoder(canvasW, canvasH, kbps * 1000, FPS, 2,
+            onFormat = { videoFormat = it }, onSample = { dispatch(it) })
+        videoEnc = ve
+        val ae = AudioEncoder(onFormat = { audioFormat = it }, onSample = { dispatch(it) })
+        audioEnc = ae
+        audio.encoder = ae
+        val latch = CountDownLatch(1)
+        gl.post {
+            try { encSurface = egl.window(ve.inputSurface) } catch (e: Exception) { Log.e(TAG, "enc surface", e) }
+            latch.countDown()
+        }
+        latch.await(2, TimeUnit.SECONDS)
+    }
+
+    private fun stopEncoders() {
+        audio.encoder = null
+        val latch = CountDownLatch(1)
+        gl.post {
+            if (encSurface != EGL14.EGL_NO_SURFACE) {
+                egl.makeCurrent(pbuffer)
+                egl.destroy(encSurface)
+                encSurface = EGL14.EGL_NO_SURFACE
+            }
+            latch.countDown()
+        }
+        latch.await(2, TimeUnit.SECONDS)
+        videoEnc?.release(); videoEnc = null
+        audioEnc?.release(); audioEnc = null
+        videoFormat = null; audioFormat = null
+    }
+
+    private fun dispatch(s: Sample) {
+        for (k in sinks) {
+            try { k.onSample(s) } catch (e: Exception) { Log.e(TAG, "sink", e) }
+        }
+    }
+
+    fun startStream(server: String, key: String) {
+        if (rtmp != null) return
+        val r = RtmpOutput(this, server, key, Prefs.bitrateKbps(ctx))
+        rtmp = r
+        r.start()
+        addSink(r)
+    }
+
+    fun stopStream() {
+        val r = rtmp ?: return
+        rtmp = null
+        r.stop()
+        removeSink(r)
+    }
+
+    fun startRecording(): Boolean {
+        if (recorder != null) return true
+        return try {
+            val m = Mp4Output(ctx, this)
+            m.open()
+            recorder = m
+            addSink(m)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "rec", e); false
+        }
+    }
+
+    fun stopRecording() {
+        val m = recorder ?: return
+        recorder = null
+        removeSink(m)
+        m.close()
+    }
+
+    fun statusText(): String? {
+        val parts = mutableListOf<String>()
+        rtmp?.let { parts += "●  " + it.statusText() }
+        recorder?.let { parts += "●  " + it.statusText() }
+        return if (parts.isEmpty()) null else parts.joinToString("     ")
+    }
+
+    fun release() {
+        stopStream()
+        stopRecording()
+        audio.release()
+        running = false
+        val latch = CountDownLatch(1)
+        gl.post {
+            for (s in sources.values) try { s.release() } catch (_: Exception) {}
+            sources.clear()
+            try { virtualDisplay?.release() } catch (_: Exception) {}
+            virtualDisplay = null
+            if (preview != EGL14.EGL_NO_SURFACE) egl.destroy(preview)
+            egl.destroy(pbuffer)
+            egl.release()
+            latch.countDown()
+        }
+        latch.await(3, TimeUnit.SECONDS)
+        glThread.quitSafely()
+        try { projection?.stop() } catch (_: Exception) {}
+        projection = null
+    }
+
+    companion object {
+        const val FPS = 30
+        private const val TAG = "Engine"
+    }
+}

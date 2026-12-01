@@ -1,0 +1,113 @@
+package com.luizpaulo.estudiolive.studio
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.luizpaulo.estudiolive.R
+import com.luizpaulo.estudiolive.engine.Engine
+
+/** Mantém o estúdio rodando mesmo com o app em segundo plano. */
+class StudioService : Service() {
+    lateinit var engine: Engine
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        val nm = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(NotificationChannel(CHANNEL, "Estúdio", NotificationManager.IMPORTANCE_LOW))
+        }
+        startFg(false)
+        Studio.init(this)
+        engine = Engine(this)
+        instance = this
+        Studio.engine = engine
+    }
+
+    private fun has(p: String) = ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
+
+    private fun startFg(withProjection: Boolean) {
+        var type = 0
+        if (Build.VERSION.SDK_INT >= 30) {
+            if (has(Manifest.permission.RECORD_AUDIO)) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            if (has(Manifest.permission.CAMERA)) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        }
+        if (withProjection && Build.VERSION.SDK_INT >= 29) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        ServiceCompat.startForeground(this, 1, notification(), type)
+    }
+
+    private fun notification(): Notification {
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, StudioActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+        )
+        val stop = PendingIntent.getService(
+            this, 1, Intent(this, StudioService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle("Estúdio Live")
+            .setContentText("Estúdio aberto")
+            .setOngoing(true)
+            .setContentIntent(open)
+            .addAction(0, "Encerrar", stop)
+            .build()
+    }
+
+    fun onProjectionResult(code: Int, data: Intent) {
+        startFg(true)
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        val mp = mpm.getMediaProjection(code, data) ?: return
+        mp.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                engine.onProjectionStopped()
+            }
+        }, Handler(Looper.getMainLooper()))
+        engine.setProjection(mp)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            sendBroadcast(Intent(ACTION_CLOSED).setPackage(packageName))
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        engine.onDisplayChanged()
+    }
+
+    override fun onDestroy() {
+        instance = null
+        Studio.engine = null
+        engine.release()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        const val CHANNEL = "estudio"
+        const val ACTION_STOP = "com.luizpaulo.estudiolive.STOP"
+        const val ACTION_CLOSED = "com.luizpaulo.estudiolive.CLOSED"
+        @Volatile var instance: StudioService? = null
+            private set
+    }
+}

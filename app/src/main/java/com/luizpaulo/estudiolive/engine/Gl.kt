@@ -1,0 +1,187 @@
+package com.luizpaulo.estudiolive.engine
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.GLUtils
+import android.opengl.Matrix
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class EglCore {
+    val display: EGLDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+    private val config: EGLConfig
+    private val context: EGLContext
+
+    init {
+        val v = IntArray(2)
+        if (!EGL14.eglInitialize(display, v, 0, v, 1)) throw RuntimeException("eglInitialize falhou")
+        config = choose(8) ?: choose(0) ?: throw RuntimeException("Sem configuração EGL")
+        context = EGL14.eglCreateContext(
+            display, config, EGL14.EGL_NO_CONTEXT,
+            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0
+        )
+    }
+
+    private fun choose(alpha: Int): EGLConfig? {
+        val attr = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, alpha,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT,
+            0x3142, 1, // EGL_RECORDABLE_ANDROID
+            EGL14.EGL_NONE
+        )
+        val cfgs = arrayOfNulls<EGLConfig>(1)
+        val n = IntArray(1)
+        return if (EGL14.eglChooseConfig(display, attr, 0, cfgs, 0, 1, n, 0) && n[0] > 0) cfgs[0] else null
+    }
+
+    fun window(surface: Surface): EGLSurface =
+        EGL14.eglCreateWindowSurface(display, config, surface, intArrayOf(EGL14.EGL_NONE), 0)
+
+    fun pbuffer(): EGLSurface = EGL14.eglCreatePbufferSurface(
+        display, config, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0
+    )
+
+    fun makeCurrent(s: EGLSurface) = EGL14.eglMakeCurrent(display, s, s, context)
+    fun swap(s: EGLSurface) = EGL14.eglSwapBuffers(display, s)
+    fun setTime(s: EGLSurface, ns: Long) = EGLExt.eglPresentationTimeANDROID(display, s, ns)
+    fun destroy(s: EGLSurface) {
+        if (s != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, s)
+    }
+
+    fun release() {
+        EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+        EGL14.eglDestroyContext(display, context)
+        EGL14.eglReleaseThread()
+        EGL14.eglTerminate(display)
+    }
+}
+
+object GlUtil {
+    private fun shader(type: Int, src: String): Int {
+        val s = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(s, src)
+        GLES20.glCompileShader(s)
+        val ok = IntArray(1)
+        GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, ok, 0)
+        if (ok[0] == 0) {
+            val log = GLES20.glGetShaderInfoLog(s)
+            GLES20.glDeleteShader(s)
+            throw RuntimeException("Shader: $log")
+        }
+        return s
+    }
+
+    fun program(vs: String, fs: String): Int {
+        val p = GLES20.glCreateProgram()
+        GLES20.glAttachShader(p, shader(GLES20.GL_VERTEX_SHADER, vs))
+        GLES20.glAttachShader(p, shader(GLES20.GL_FRAGMENT_SHADER, fs))
+        GLES20.glLinkProgram(p)
+        val ok = IntArray(1)
+        GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, ok, 0)
+        if (ok[0] == 0) throw RuntimeException("Link: " + GLES20.glGetProgramInfoLog(p))
+        return p
+    }
+
+    private fun params(target: Int) {
+        GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+    }
+
+    fun oesTexture(): Int {
+        val t = IntArray(1)
+        GLES20.glGenTextures(1, t, 0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, t[0])
+        params(GLES11Ext.GL_TEXTURE_EXTERNAL_OES)
+        return t[0]
+    }
+
+    fun texture(bmp: Bitmap): Int {
+        val t = IntArray(1)
+        GLES20.glGenTextures(1, t, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t[0])
+        params(GLES20.GL_TEXTURE_2D)
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
+        return t[0]
+    }
+
+    fun delete(tex: Int) {
+        if (tex != 0) GLES20.glDeleteTextures(1, intArrayOf(tex), 0)
+    }
+}
+
+class Renderer {
+    private class Prog(fs: String) {
+        val id = GlUtil.program(VS, fs)
+        val aPos = GLES20.glGetAttribLocation(id, "aPos")
+        val uRect = GLES20.glGetUniformLocation(id, "uRect")
+        val uTexM = GLES20.glGetUniformLocation(id, "uTexM")
+        val uTint = GLES20.glGetUniformLocation(id, "uTint")
+        val uTex = GLES20.glGetUniformLocation(id, "uTex")
+    }
+
+    private val oes = Prog(FS_OES)
+    private val tex2d = Prog(FS_2D)
+    private val quad = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+        put(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)); position(0)
+    }
+    private val white = GlUtil.texture(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) })
+    private val ident = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+
+    fun draw(isOes: Boolean, tex: Int, x: Float, y: Float, w: Float, h: Float, texM: FloatArray, r: Float, g: Float, b: Float, a: Float) {
+        val p = if (isOes) oes else tex2d
+        GLES20.glUseProgram(p.id)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(if (isOes) GLES11Ext.GL_TEXTURE_EXTERNAL_OES else GLES20.GL_TEXTURE_2D, tex)
+        GLES20.glUniform1i(p.uTex, 0)
+        GLES20.glUniform4f(p.uRect, x, y, w, h)
+        GLES20.glUniformMatrix4fv(p.uTexM, 1, false, texM, 0)
+        GLES20.glUniform4f(p.uTint, r, g, b, a)
+        GLES20.glEnableVertexAttribArray(p.aPos)
+        GLES20.glVertexAttribPointer(p.aPos, 2, GLES20.GL_FLOAT, false, 8, quad)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(p.aPos)
+    }
+
+    fun solid(x: Float, y: Float, w: Float, h: Float, r: Float, g: Float, b: Float, a: Float) =
+        draw(false, white, x, y, w, h, ident, r * a, g * a, b * a, a)
+
+    companion object {
+        const val VS = """
+attribute vec2 aPos;
+uniform vec4 uRect;
+uniform mat4 uTexM;
+varying vec2 vTex;
+void main() {
+  gl_Position = vec4(2.0 * (uRect.x + aPos.x * uRect.z) - 1.0, 1.0 - 2.0 * (uRect.y + (1.0 - aPos.y) * uRect.w), 0.0, 1.0);
+  vTex = (uTexM * vec4(aPos, 0.0, 1.0)).xy;
+}
+"""
+        const val FS_OES = """#extension GL_OES_EGL_image_external : require
+precision mediump float;
+varying vec2 vTex;
+uniform samplerExternalOES uTex;
+uniform vec4 uTint;
+void main() { gl_FragColor = texture2D(uTex, vTex) * uTint; }
+"""
+        const val FS_2D = """
+precision mediump float;
+varying vec2 vTex;
+uniform sampler2D uTex;
+uniform vec4 uTint;
+void main() { gl_FragColor = texture2D(uTex, vTex) * uTint; }
+"""
+    }
+}
