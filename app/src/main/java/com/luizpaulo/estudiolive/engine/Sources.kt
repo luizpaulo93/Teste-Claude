@@ -45,6 +45,7 @@ abstract class OesSource(key: String) : Source(key) {
     protected lateinit var surfaceTexture: SurfaceTexture
     protected lateinit var surface: Surface
     @Volatile private var frameAvailable = false
+    @Volatile var lastFrameNs = 0L
 
     protected fun initOes() {
         texId = GlUtil.oesTexture()
@@ -60,6 +61,7 @@ abstract class OesSource(key: String) : Source(key) {
                 surfaceTexture.updateTexImage()
                 surfaceTexture.getTransformMatrix(texMatrix)
                 ready = true
+                lastFrameNs = System.nanoTime()
             } catch (_: Exception) {
             }
         }
@@ -103,15 +105,15 @@ class ScreenSource(private val engine: Engine) : OesSource("screen") {
     }
 }
 
-/** Câmera do próprio tablet. */
+/** Câmera do próprio tablet. Reabre sozinha se o sistema a desligar. */
 class LocalCameraSource(private val ctx: Context, private val cameraId: String) : OesSource("cam:$cameraId") {
     private val thread = HandlerThread("cam-$cameraId").apply { start() }
     private val handler = Handler(thread.looper)
     private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     @Volatile private var released = false
+    @Volatile private var lastOpenNs = 0L
 
-    @SuppressLint("MissingPermission")
     override fun start() {
         initOes()
         try {
@@ -126,29 +128,66 @@ class LocalCameraSource(private val ctx: Context, private val cameraId: String) 
             val rot = (dm.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: 0) * 90
             baseRotation = (360 - rot) % 360
             baseMirror = ch.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+        } catch (_: Exception) {
+        }
+        handler.post { open() }
+    }
+
+    /** Chamado a cada quadro: se a câmera parou de mandar imagem, reabre. */
+    fun watchdog(now: Long) {
+        if (released) return
+        if (now - maxOf(lastFrameNs, lastOpenNs) > 3_000_000_000L) {
+            lastOpenNs = now
+            handler.post { closeCamera(); open() }
+        }
+    }
+
+    private fun closeCamera() {
+        try { session?.close() } catch (_: Exception) {}
+        try { camera?.close() } catch (_: Exception) {}
+        session = null
+        camera = null
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun open() {
+        if (released) return
+        lastOpenNs = System.nanoTime()
+        try {
+            val cm = ctx.getSystemService(CameraManager::class.java)
             cm.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(cam: CameraDevice) {
                     if (released) { cam.close(); return }
                     camera = cam
-                    @Suppress("DEPRECATION")
-                    cam.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
-                        override fun onConfigured(s: CameraCaptureSession) {
-                            if (released) { s.close(); return }
-                            session = s
-                            try {
-                                val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-                                req.addTarget(surface)
-                                s.setRepeatingRequest(req.build(), null, handler)
-                            } catch (_: Exception) {
+                    try {
+                        @Suppress("DEPRECATION")
+                        cam.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(s: CameraCaptureSession) {
+                                if (released) { s.close(); return }
+                                session = s
+                                try {
+                                    val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                                    req.addTarget(surface)
+                                    s.setRepeatingRequest(req.build(), null, handler)
+                                } catch (_: Exception) {
+                                }
                             }
-                        }
 
-                        override fun onConfigureFailed(s: CameraCaptureSession) {}
-                    }, handler)
+                            override fun onConfigureFailed(s: CameraCaptureSession) {}
+                        }, handler)
+                    } catch (_: Exception) {
+                    }
                 }
 
-                override fun onDisconnected(cam: CameraDevice) { cam.close() }
-                override fun onError(cam: CameraDevice, error: Int) { cam.close() }
+                override fun onDisconnected(cam: CameraDevice) {
+                    cam.close()
+                    if (camera === cam) camera = null
+                }
+
+                override fun onError(cam: CameraDevice, error: Int) {
+                    cam.close()
+                    if (camera === cam) camera = null
+                }
             }, handler)
         } catch (_: Exception) {
         }
@@ -156,9 +195,9 @@ class LocalCameraSource(private val ctx: Context, private val cameraId: String) 
 
     override fun release() {
         released = true
-        try { session?.close() } catch (_: Exception) {}
-        try { camera?.close() } catch (_: Exception) {}
+        handler.post { closeCamera() }
         thread.quitSafely()
+        try { thread.join(1000) } catch (_: Exception) {}
         releaseOes()
     }
 }

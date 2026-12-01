@@ -1,6 +1,9 @@
 package com.luizpaulo.estudiolive.studio
 
+import android.app.PictureInPictureParams
 import android.content.Intent
+import android.content.res.Configuration
+import android.util.Rational
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.hardware.camera2.CameraCharacteristics
@@ -66,6 +69,8 @@ class StudioActivity : AppCompatActivity() {
     private var surfW = 0
     private var surfH = 0
     private var clean = false
+    private var inPip = false
+    private var pipAuto: Boolean? = null
     private var sourcesSheet: BottomSheetDialog? = null
     private var sourcesBody: LinearLayout? = null
     private var afterProjection: (() -> Unit)? = null
@@ -121,6 +126,7 @@ class StudioActivity : AppCompatActivity() {
         findViewById<View>(R.id.btnAudio).setOnClickListener { showAudio() }
         findViewById<View>(R.id.btnSettings).setOnClickListener { showSettings() }
         findViewById<View>(R.id.btnClean).setOnClickListener { setClean(true) }
+        findViewById<View>(R.id.btnPip).setOnClickListener { enterPip() }
         btnRec.setOnClickListener { toggleRec() }
         btnLive.setOnClickListener { toggleLive() }
 
@@ -167,7 +173,12 @@ class StudioActivity : AppCompatActivity() {
         override fun run() {
             val e = engine
             val st = e?.statusText()
-            pill.visibility = if (st != null && !clean) View.VISIBLE else View.GONE
+            pill.visibility = if (st != null && !clean && !inPip) View.VISIBLE else View.GONE
+            val auto = e?.isEncoding == true
+            if (Build.VERSION.SDK_INT >= 31 && auto != pipAuto) {
+                pipAuto = auto
+                try { setPictureInPictureParams(pipParams()) } catch (_: Exception) {}
+            }
             pill.text = st ?: ""
             val live = e?.rtmp != null
             btnLive.text = if (live) "Encerrar" else "Ao vivo"
@@ -267,6 +278,7 @@ class StudioActivity : AppCompatActivity() {
             }
         })
         preview.setOnTouchListener { v, e ->
+            if (inPip) return@setOnTouchListener false
             gestures.onTouchEvent(e)
             if (clean) return@setOnTouchListener true
             scale.onTouchEvent(e)
@@ -323,7 +335,7 @@ class StudioActivity : AppCompatActivity() {
     private fun setClean(on: Boolean) {
         clean = on
         engine?.showSelection = !on
-        bar.visibility = if (on) View.GONE else View.VISIBLE
+        bar.visibility = if (on || inPip) View.GONE else View.VISIBLE
         val c = WindowCompat.getInsetsController(window, window.decorView)
         if (on) {
             c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -332,6 +344,39 @@ class StudioActivity : AppCompatActivity() {
         } else {
             c.show(WindowInsetsCompat.Type.systemBars())
         }
+        poll.run()
+    }
+
+    // ---------- Prévia flutuante (picture-in-picture) ----------
+
+    private fun pipParams(): PictureInPictureParams {
+        val b = PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9))
+        if (Build.VERSION.SDK_INT >= 31) {
+            b.setAutoEnterEnabled(engine?.isEncoding == true)
+            b.setSeamlessResizeEnabled(false)
+        }
+        return b.build()
+    }
+
+    private fun enterPip() {
+        try {
+            if (!enterPictureInPictureMode(pipParams())) toast("Ative \"Picture-in-picture\" para o app nas configurações do Android.")
+        } catch (e: Exception) {
+            toast("Este aparelho não permite prévia flutuante.")
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < 31 && engine?.isEncoding == true) enterPip()
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
+        sourcesSheet?.dismiss()
+        bar.visibility = if (inPip || clean) View.GONE else View.VISIBLE
+        engine?.showSelection = !inPip && !clean
         poll.run()
     }
 
@@ -413,9 +458,12 @@ class StudioActivity : AppCompatActivity() {
                 setOnClickListener { f() }
             })
         }
+        act("Menor") { resize(l, 0.85f) }
+        act("Maior") { resize(l, 1.15f) }
+        act("Canto") { nextCorner(l) }
+        act("Tela toda") { toggleFull(l) }
         act("Subir") { Studio.moveLayer(l.id, 1) }
         act("Descer") { Studio.moveLayer(l.id, -1) }
-        act("Tela toda") { toggleFull(l) }
         act("Girar") { Studio.updateLayer(l.id) { it.copy(rotation = (it.rotation + 90) % 360) } }
         act("Espelhar") { Studio.updateLayer(l.id) { it.copy(mirror = !it.mirror) } }
         act(if (l.fill) "Esticar" else "Recortar") { Studio.updateLayer(l.id) { it.copy(fill = !it.fill) } }
@@ -425,12 +473,36 @@ class StudioActivity : AppCompatActivity() {
         return android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row) }
     }
 
+    private fun resize(l: Layer, f: Float) {
+        Studio.updateLayer(l.id) {
+            val nw = (it.w * f).coerceIn(0.05f, 1f)
+            val nh = (it.h * f).coerceIn(0.05f, 1f)
+            val cx = it.x + it.w / 2
+            val cy = it.y + it.h / 2
+            it.copy(x = (cx - nw / 2).coerceIn(-0.2f, 1f - nw + 0.2f), y = (cy - nh / 2).coerceIn(-0.2f, 1f - nh + 0.2f), w = nw, h = nh)
+        }
+    }
+
+    /** Leva a camada para o próximo canto: ↘ ↙ ↖ ↗ */
+    private fun nextCorner(l: Layer) {
+        val m = 0.02f
+        val right = l.x + l.w / 2 > 0.5f
+        val bottom = l.y + l.h / 2 > 0.5f
+        val (nx, ny) = when {
+            right && bottom -> m to 1f - l.h - m
+            !right && bottom -> m to m
+            !right && !bottom -> 1f - l.w - m to m
+            else -> 1f - l.w - m to 1f - l.h - m
+        }
+        Studio.updateLayer(l.id) { it.copy(x = nx, y = ny) }
+    }
+
     private fun defaultRect(): FloatArray =
         if (Studio.current().layers.none { it.visible }) floatArrayOf(0f, 0f, 1f, 1f)
         else floatArrayOf(0.62f, 0.6f, 0.35f, 0.35f)
 
     private fun addSourceMenu() {
-        val items = arrayOf("Tela do tablet", "Câmera do celular", "Câmera do tablet", "Imagem", "Texto", "Cor de fundo")
+        val items = arrayOf("Tela do tablet", "Câmera do celular", "Câmera do tablet", "Imagem ou overlay (PNG)", "Texto", "Cor de fundo")
         MaterialAlertDialogBuilder(this).setTitle("Adicionar fonte").setItems(items) { _, w ->
             when (w) {
                 0 -> addScreen()
@@ -451,10 +523,28 @@ class StudioActivity : AppCompatActivity() {
         projectionLauncher.launch(mpm.createScreenCaptureIntent())
     }
 
+    /** A tela só é capturada de verdade quando você grava ou transmite. */
     private fun addScreen() {
-        requestProjection({
-            Studio.addLayer(Layer(type = SourceType.SCREEN, name = "Tela do tablet", x = 0f, y = 0f, w = 1f, h = 1f), atBottom = true)
-        })
+        val existing = Studio.current().layers.firstOrNull { it.type == SourceType.SCREEN }
+        if (existing != null) { Studio.select(existing.id); return }
+        Studio.addLayer(Layer(type = SourceType.SCREEN, name = "Tela do tablet", x = 0f, y = 0f, w = 1f, h = 1f), atBottom = true)
+        val e = engine
+        if (e != null && e.isEncoding && e.projection == null) requestProjection({})
+    }
+
+    private fun needsProjection(): Boolean =
+        Studio.allLayers().any { it.type == SourceType.SCREEN } || (engine?.audio?.wantSystem == true && Build.VERSION.SDK_INT >= 29)
+
+    /** Pede a captura de tela (se a cena usar) e então executa a ação. */
+    private fun withProjection(action: () -> Unit) {
+        val e = engine ?: return
+        if (!needsProjection() || e.projection != null) { action(); return }
+        requestProjection(action, action)
+    }
+
+    private fun releaseProjectionIfIdle() {
+        val e = engine ?: return
+        if (e.rtmp == null && e.recorder == null) StudioService.instance?.stopProjection()
     }
 
     private fun remoteDialog(existing: Layer?) {
@@ -622,11 +712,15 @@ class StudioActivity : AppCompatActivity() {
         val sysMeter = meter()
         val sys = MaterialSwitch(this).apply {
             text = "Som do tablet (vídeos, jogos, apps)"
-            isChecked = e.audio.systemEnabled
+            isChecked = e.audio.wantSystem
             setOnCheckedChangeListener { b, on ->
+                if (on && Build.VERSION.SDK_INT < 29) { toast("Precisa de Android 10 ou mais novo."); b.isChecked = false; return@setOnCheckedChangeListener }
+                e.audio.wantSystem = on
+                Prefs.setSysAudio(this@StudioActivity, on)
                 if (!on) { e.audio.setSystem(null); return@setOnCheckedChangeListener }
-                if (Build.VERSION.SDK_INT < 29) { toast("Precisa de Android 10 ou mais novo."); b.isChecked = false; return@setOnCheckedChangeListener }
-                requestProjection({ e.audio.setSystem(e.projection) }, { b.isChecked = false })
+                val mp = e.projection
+                if (mp != null) e.audio.setSystem(mp)
+                else if (e.isEncoding) requestProjection({})
             }
         }
 
@@ -692,24 +786,30 @@ class StudioActivity : AppCompatActivity() {
         val e = engine ?: return
         if (e.rtmp != null) {
             MaterialAlertDialogBuilder(this).setTitle("Encerrar transmissão?")
-                .setPositiveButton("Encerrar") { _, _ -> e.stopStream(); poll.run() }
+                .setPositiveButton("Encerrar") { _, _ -> e.stopStream(); releaseProjectionIfIdle(); poll.run() }
                 .setNegativeButton("Continuar", null).show()
             return
         }
         val key = Prefs.key(this)
         if (key.isEmpty()) { showSettings(startAfter = true); return }
-        e.startStream(Prefs.server(this), key)
-        poll.run()
+        withProjection {
+            e.startStream(Prefs.server(this), key)
+            poll.run()
+        }
     }
 
     private fun toggleRec() {
         val e = engine ?: return
         if (e.recorder != null) {
             e.stopRecording()
+            releaseProjectionIfIdle()
             toast("Vídeo salvo em Filmes/EstudioLive")
-        } else if (!e.startRecording()) {
-            toast("Não foi possível iniciar a gravação.")
+            poll.run()
+        } else {
+            withProjection {
+                if (!e.startRecording()) toast("Não foi possível iniciar a gravação.")
+                poll.run()
+            }
         }
-        poll.run()
     }
 }

@@ -175,7 +175,8 @@ class AudioMixer(private val ctx: Context) {
     @Volatile var sysLevel = 0f
     @Volatile var encoder: AudioEncoder? = null
     @Volatile private var running = true
-    val systemEnabled get() = system != null
+    /** O usuário quer o som do tablet (aplicado quando a captura de tela estiver ativa). */
+    @Volatile var wantSystem = false
 
     fun start() {
         thread(name = "mixer", priority = Thread.MAX_PRIORITY) { loop() }

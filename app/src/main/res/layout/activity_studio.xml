@@ -89,6 +89,14 @@
             app:icon="@drawable/ic_tune" />
 
         <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnPip"
+            style="@style/BarIcon"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:contentDescription="Prévia flutuante"
+            app:icon="@drawable/ic_pip" />
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btnClean"
             style="@style/BarIcon"
             android:layout_width="wrap_content"

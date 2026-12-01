@@ -65,6 +65,10 @@ class Engine(private val ctx: Context) {
     @Volatile var rtmp: RtmpOutput? = null; private set
     @Volatile var recorder: Mp4Output? = null; private set
 
+    private val placeholders = HashMap<String, Triple<Int, Int, Int>>()
+    private val flipM = FloatArray(16).also {
+        Matrix.setIdentityM(it, 0); Matrix.translateM(it, 0, 0f, 1f, 0f); Matrix.scaleM(it, 0, 1f, -1f, 1f)
+    }
     private val tmpM = FloatArray(16)
     private val outM = FloatArray(16)
     private var nextFrameNs = 0L
@@ -81,6 +85,7 @@ class Engine(private val ctx: Context) {
         }
         audio.start()
         audio.setMic(Prefs.mic(ctx))
+        audio.wantSystem = Prefs.sysAudio(ctx)
     }
 
     val isEncoding get() = videoEnc != null
@@ -146,6 +151,7 @@ class Engine(private val ctx: Context) {
                 Log.e(TAG, "virtual display", e); null
             }
             (sources["screen"] as? ScreenSource)?.attach()
+            if (audio.wantSystem) audio.setSystem(mp)
         }
     }
 
@@ -215,7 +221,10 @@ class Engine(private val ctx: Context) {
 
     private fun render(now: Long) {
         egl.makeCurrent(pbuffer)
-        for (s in sources.values) s.update()
+        for (s in sources.values) {
+            s.update()
+            if (s is LocalCameraSource) s.watchdog(now)
+        }
         val layers = program
         if (encSurface != EGL14.EGL_NO_SURFACE) {
             egl.makeCurrent(encSurface)
@@ -245,8 +254,12 @@ class Engine(private val ctx: Context) {
         GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
         for (l in layers) {
             if (!l.visible) continue
-            val s = sources[l.sourceKey] ?: continue
-            if (!s.ready) continue
+            val s = sources[l.sourceKey]
+            if (s == null || !s.ready) {
+                // Só na prévia: mostra onde a fonte vai aparecer enquanto não há imagem.
+                if (selection) drawPlaceholder(l, vpW, vpH)
+                continue
+            }
             texMatrix(l, s)
             val o = l.opacity
             renderer.draw(s.isOes, s.texId, l.x, l.y, l.w, l.h, outM, o, o, o, o)
@@ -264,6 +277,25 @@ class Engine(private val ctx: Context) {
             }
         }
         GLES20.glDisable(GLES20.GL_BLEND)
+    }
+
+    private fun drawPlaceholder(l: Layer, vpW: Float, vpH: Float) {
+        val label = when (l.type) {
+            SourceType.SCREEN -> "Tela do tablet"
+            SourceType.REMOTE_CAMERA -> "Câmera do celular"
+            SourceType.LOCAL_CAMERA -> "Câmera"
+            else -> return
+        }
+        renderer.solid(l.x, l.y, l.w, l.h, 0.13f, 0.14f, 0.17f, 1f)
+        val (tex, bw, bh) = placeholders.getOrPut(label) {
+            val bmp = TextRenderer.render(label, 30f, 0xFF8A8D96.toInt(), 0)
+            val t = Triple(GlUtil.texture(bmp), bmp.width, bmp.height)
+            bmp.recycle(); t
+        }
+        var lw = bw / vpW
+        var lh = bh / vpH
+        if (lw > l.w * 0.9f) { val k = l.w * 0.9f / lw; lw *= k; lh *= k }
+        renderer.draw(false, tex, l.x + (l.w - lw) / 2, l.y + (l.h - lh) / 2, lw, lh, flipM, 1f, 1f, 1f, 1f)
     }
 
     /** Calcula giro, espelho e recorte (preencher) para a camada. */

@@ -28,6 +28,8 @@ object Prefs {
     fun setKey(c: Context, v: String) = p(c).edit().putString("key", v).apply()
     fun mic(c: Context) = p(c).getString("mic", "default")!!
     fun setMic(c: Context, v: String) = p(c).edit().putString("mic", v).apply()
+    fun sysAudio(c: Context) = p(c).getBoolean("sys", false)
+    fun setSysAudio(c: Context, v: Boolean) = p(c).edit().putBoolean("sys", v).apply()
     fun lastHost(c: Context) = p(c).getString("host", "")!!
     fun setLastHost(c: Context, v: String) = p(c).edit().putString("host", v).apply()
     fun camQuality(c: Context) = p(c).getInt("camq", 720)

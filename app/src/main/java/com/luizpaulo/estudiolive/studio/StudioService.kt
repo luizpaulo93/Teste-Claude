@@ -76,9 +76,18 @@ class StudioService : Service() {
         mp.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 engine.onProjectionStopped()
+                try { startFg(false) } catch (_: Exception) {}
             }
         }, Handler(Looper.getMainLooper()))
         engine.setProjection(mp)
+    }
+
+    /** Desliga a captura de tela (o ícone de compartilhamento some). */
+    fun stopProjection() {
+        val mp = engine.projection ?: return
+        try { mp.stop() } catch (_: Exception) {}
+        engine.onProjectionStopped()
+        try { startFg(false) } catch (_: Exception) {}
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
