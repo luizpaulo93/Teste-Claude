@@ -56,6 +56,8 @@ class Engine(private val ctx: Context) {
     val audio = AudioMixer(ctx)
     @Volatile var projection: MediaProjection? = null; private set
     @Volatile var virtualDisplay: VirtualDisplay? = null; private set
+    /** No modo "um único app": falso quando o app compartilhado sai da frente. */
+    @Volatile var screenVisible = true
 
     private var videoEnc: VideoEncoder? = null
     private var audioEnc: AudioEncoder? = null
@@ -141,6 +143,7 @@ class Engine(private val ctx: Context) {
         gl.post {
             virtualDisplay?.release()
             projection = mp
+            screenVisible = true
             val (w, h) = screenSize()
             virtualDisplay = try {
                 mp.createVirtualDisplay(

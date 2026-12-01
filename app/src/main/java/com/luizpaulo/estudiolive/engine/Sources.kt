@@ -95,6 +95,11 @@ class ScreenSource(private val engine: Engine) : OesSource("screen") {
         surfaceTexture.setDefaultBufferSize(w, h)
     }
 
+    override fun update() {
+        // Enquanto o app compartilhado está escondido, mantém a última imagem (em vez de preto).
+        if (engine.screenVisible) super.update()
+    }
+
     fun detach() {
         ready = false
     }

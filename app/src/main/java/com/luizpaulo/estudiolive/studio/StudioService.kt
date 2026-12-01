@@ -78,6 +78,10 @@ class StudioService : Service() {
                 engine.onProjectionStopped()
                 try { startFg(false) } catch (_: Exception) {}
             }
+
+            override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                engine.screenVisible = isVisible
+            }
         }, Handler(Looper.getMainLooper()))
         engine.setProjection(mp)
     }
