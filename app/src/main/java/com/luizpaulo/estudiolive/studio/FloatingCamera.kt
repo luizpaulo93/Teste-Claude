@@ -49,6 +49,24 @@ class FloatingCamera(private val svc: StudioService) {
 
     val isShowing get() = root != null
 
+    private fun notifyControls() {
+        if (root != null) svc.controls.anchorTo(lp.x, lp.y, lp.width, lp.height)
+    }
+
+    /** Se a cena mudar e a webcam for outra camada, a janelinha passa a mostrar essa. */
+    private val studioListener: () -> Unit = {
+        val cam = StudioControl.cameraLayer()
+        if (root != null && cam?.id != layerId) {
+            layerId = cam?.id
+            svc.engine.floatLayerId = cam?.id
+            if (cam != null) {
+                layerToWindow(cam)
+                try { wm.updateViewLayout(root, lp) } catch (_: Exception) {}
+                notifyControls()
+            }
+        }
+    }
+
     private fun dp(v: Int) = (v * density).toInt()
 
     private fun screen(): Pair<Int, Int> {
@@ -197,6 +215,8 @@ class FloatingCamera(private val svc: StudioService) {
             wm.addView(r, lp)
             root = r
             ui.post(tick)
+            Studio.addListener(studioListener)
+            notifyControls()
         } catch (e: Exception) {
             svc.engine.floatLayerId = null
         }
@@ -205,6 +225,8 @@ class FloatingCamera(private val svc: StudioService) {
     fun hide() {
         val r = root ?: return
         root = null
+        Studio.removeListener(studioListener)
+        svc.controls.detach()
         ui.removeCallbacks(tick)
         ui.removeCallbacks(hideControls)
         try { wm.removeView(r) } catch (_: Exception) {}
@@ -300,6 +322,7 @@ class FloatingCamera(private val svc: StudioService) {
         lp.y = lp.y.coerceIn(-lp.height / 2, sh - lp.height / 2)
         try { wm.updateViewLayout(r, lp) } catch (_: Exception) {}
         windowToLayer(save)
+        notifyControls()
     }
 
     /** Se a orientação da tela mudar, reposiciona a janelinha a partir da camada. */
@@ -308,6 +331,7 @@ class FloatingCamera(private val svc: StudioService) {
         val l = Studio.current().layers.firstOrNull { it.id == layerId } ?: return
         layerToWindow(l)
         try { wm.updateViewLayout(r, lp) } catch (_: Exception) {}
+        notifyControls()
     }
 
     @Suppress("unused")

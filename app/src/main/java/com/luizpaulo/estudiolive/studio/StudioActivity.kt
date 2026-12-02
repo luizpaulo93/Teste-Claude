@@ -206,7 +206,7 @@ class StudioActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        StudioService.instance?.floating?.hide()
+        StudioService.instance?.hideOverlays()
         pipState = null
         Studio.addListener(listener)
         ui.post(poll)
@@ -216,7 +216,7 @@ class StudioActivity : AppCompatActivity() {
     override fun onStop() {
         // Saiu do app com o estúdio aberto: aparece a webcam flutuante.
         if (!isChangingConfigurations && !isFinishing && !inPip && Settings.canDrawOverlays(this)) {
-            StudioService.instance?.floating?.show()
+            StudioService.instance?.showOverlays()
         }
         Studio.removeListener(listener)
         ui.removeCallbacks(poll)

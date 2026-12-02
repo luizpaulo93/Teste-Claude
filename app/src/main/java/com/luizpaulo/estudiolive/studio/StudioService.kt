@@ -28,6 +28,19 @@ class StudioService : Service() {
         private set
     lateinit var floating: FloatingCamera
         private set
+    lateinit var controls: FloatingControls
+        private set
+
+    /** Saiu do app: mostra a webcam e o botão de controle por cima dos outros apps. */
+    fun showOverlays() {
+        controls.show()
+        floating.show()
+    }
+
+    fun hideOverlays() {
+        floating.hide()
+        controls.hide()
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -39,6 +52,7 @@ class StudioService : Service() {
         Studio.init(this)
         engine = Engine(this)
         floating = FloatingCamera(this)
+        controls = FloatingControls(this)
         instance = this
         Studio.engine = engine
     }
@@ -107,7 +121,7 @@ class StudioService : Service() {
 
     /** Fechou o app pela lista de recentes: encerra tudo (salva a gravação) e some a janelinha. */
     override fun onTaskRemoved(rootIntent: Intent?) {
-        floating.hide()
+        hideOverlays()
         engine.stopStream()
         engine.stopRecording()
         stopSelf()
@@ -121,7 +135,7 @@ class StudioService : Service() {
     }
 
     override fun onDestroy() {
-        floating.hide()
+        hideOverlays()
         instance = null
         Studio.engine = null
         engine.release()
