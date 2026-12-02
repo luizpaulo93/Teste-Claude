@@ -81,6 +81,10 @@ object Prefs {
     fun setCamDenoise(c: Context, v: Boolean) = p(c).edit().putBoolean("camdn", v).apply()
     fun denoise(c: Context) = p(c).getBoolean("dn", true)
     fun setDenoise(c: Context, v: Boolean) = p(c).edit().putBoolean("dn", v).apply()
+    fun camIndex(c: Context) = p(c).getInt("camidx", -1)
+    fun setCamIndex(c: Context, v: Int) = p(c).edit().putInt("camidx", v).apply()
+    fun lastColor(c: Context) = p(c).getInt("lastcolor", 0xFF1F2228.toInt())
+    fun setLastColor(c: Context, v: Int) = p(c).edit().putInt("lastcolor", v).apply()
     fun camMic(c: Context) = p(c).getString("cammic", "default")!!
     fun setCamMic(c: Context, v: String) = p(c).edit().putString("cammic", v).apply()
 }

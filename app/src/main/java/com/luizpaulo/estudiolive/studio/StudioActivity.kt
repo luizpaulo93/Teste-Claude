@@ -69,6 +69,9 @@ import com.luizpaulo.estudiolive.util.Prefs
 import com.luizpaulo.estudiolive.util.TextRenderer
 
 private const val ACTION_PIP = "com.luizpaulo.estudiolive.PIP"
+private const val PANEL_NONE = 0
+private const val PANEL_SOURCES = 1
+private const val PANEL_AUDIO = 2
 
 class StudioActivity : AppCompatActivity() {
     private lateinit var preview: SurfaceView
@@ -94,7 +97,11 @@ class StudioActivity : AppCompatActivity() {
             }
         }
     }
-    private var sourcesSheet: BottomSheetDialog? = null
+    private lateinit var side: View
+    private lateinit var sideBody: LinearLayout
+    private lateinit var sideTitle: TextView
+    private var panel = PANEL_NONE
+    private var audioMeters: Runnable? = null
     private var sourcesBody: LinearLayout? = null
     private var afterProjection: (() -> Unit)? = null
     private var projectionFailed: (() -> Unit)? = null
@@ -155,10 +162,15 @@ class StudioActivity : AppCompatActivity() {
         }
         btnRec.setOnClickListener { toggleRec() }
         btnLive.setOnClickListener { toggleLive() }
+        side = findViewById(R.id.sidePanel)
+        sideBody = findViewById(R.id.sideBody)
+        sideTitle = findViewById(R.id.sideTitle)
+        findViewById<View>(R.id.sideClose).setOnClickListener { closePanel() }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (clean) { setClean(false); return }
+                if (panel != PANEL_NONE) { closePanel(); return }
                 val e = engine
                 if (e != null && e.isEncoding) {
                     Toast.makeText(this@StudioActivity, "Continua rodando em segundo plano.", Toast.LENGTH_SHORT).show()
@@ -292,7 +304,7 @@ class StudioActivity : AppCompatActivity() {
         add.contentDescription = "Nova cena"
         add.setOnClickListener { Studio.addScene() }
         sceneBar.addView(add)
-        if (sourcesSheet?.isShowing == true) fillSources()
+        if (panel == PANEL_SOURCES) fillSources()
     }
 
     private fun sceneMenu(i: Int) {
@@ -401,6 +413,8 @@ class StudioActivity : AppCompatActivity() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (moved) Studio.save()
                     dragId = null
+                    engine?.guideX = -1f
+                    engine?.guideY = -1f
                 }
             }
             true
@@ -487,14 +501,26 @@ class StudioActivity : AppCompatActivity() {
     }
 
     /** Ímã suave nas bordas da tela. */
+    /** Ímã nas bordas e no centro da cena, com linhas-guia (só na prévia). */
+    @Suppress("UNUSED_PARAMETER")
     private fun snap(l: Layer, dx: Float, dy: Float): Layer {
-        val t = 0.012f
+        val t = 0.010f
         var x = l.x
         var y = l.y
-        if (kotlin.math.abs(x) < t && dx != 0f) x = 0f
-        if (kotlin.math.abs(x + l.w - 1f) < t && dx != 0f) x = 1f - l.w
-        if (kotlin.math.abs(y) < t && dy != 0f) y = 0f
-        if (kotlin.math.abs(y + l.h - 1f) < t && dy != 0f) y = 1f - l.h
+        var gx = -1f
+        var gy = -1f
+        when {
+            kotlin.math.abs(x + l.w / 2 - 0.5f) < t -> { x = 0.5f - l.w / 2; gx = 0.5f }
+            kotlin.math.abs(x) < t -> { x = 0f; gx = 0f }
+            kotlin.math.abs(x + l.w - 1f) < t -> { x = 1f - l.w; gx = 1f }
+        }
+        when {
+            kotlin.math.abs(y + l.h / 2 - 0.5f) < t -> { y = 0.5f - l.h / 2; gy = 0.5f }
+            kotlin.math.abs(y) < t -> { y = 0f; gy = 0f }
+            kotlin.math.abs(y + l.h - 1f) < t -> { y = 1f - l.h; gy = 1f }
+        }
+        engine?.guideX = gx
+        engine?.guideY = gy
         return l.copy(x = x, y = y)
     }
 
@@ -577,7 +603,7 @@ class StudioActivity : AppCompatActivity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPip = isInPictureInPictureMode
-        sourcesSheet?.dismiss()
+        closePanel()
         bar.visibility = if (inPip || clean) View.GONE else View.VISIBLE
         engine?.showSelection = !inPip && !clean
         poll.run()
@@ -585,16 +611,35 @@ class StudioActivity : AppCompatActivity() {
 
     // ---------- Fontes ----------
 
+    /** Abre o painel lateral (desliza da direita). */
+    private fun openPanel(mode: Int, title: String) {
+        audioMeters?.let { ui.removeCallbacks(it) }
+        audioMeters = null
+        panel = mode
+        sideTitle.text = title
+        sideBody.removeAllViews()
+        sideBody.setPadding(dp(16), dp(4), dp(16), dp(20))
+        if (side.visibility != View.VISIBLE) {
+            side.visibility = View.VISIBLE
+            side.translationX = dp(380).toFloat()
+            side.animate().translationX(0f).setDuration(180).start()
+        }
+    }
+
+    private fun closePanel() {
+        if (panel == PANEL_NONE) return
+        panel = PANEL_NONE
+        sourcesBody = null
+        audioMeters?.let { ui.removeCallbacks(it) }
+        audioMeters = null
+        side.animate().translationX(dp(380).toFloat()).setDuration(160).withEndAction { side.visibility = View.GONE }.start()
+    }
+
     private fun showSources() {
-        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(8), dp(18), dp(24)) }
-        val sheet = BottomSheetDialog(this)
-        sheet.setContentView(android.widget.ScrollView(this).apply { addView(body) })
-        sheet.window?.setDimAmount(0f)
-        sourcesSheet = sheet
-        sourcesBody = body
+        if (panel == PANEL_SOURCES) { closePanel(); return }
+        openPanel(PANEL_SOURCES, "Fontes")
+        sourcesBody = sideBody
         fillSources()
-        sheet.setOnDismissListener { sourcesSheet = null; sourcesBody = null }
-        sheet.show()
     }
 
     private fun fillSources() {
@@ -672,6 +717,8 @@ class StudioActivity : AppCompatActivity() {
         act("Maior") { resize(l, 1.15f) }
         act("Canto") { nextCorner(l) }
         act("Tela toda") { toggleFull(l) }
+        act("Para frente") { Studio.moveLayerTo(l.id, top = true) }
+        act("Para trás") { Studio.moveLayerTo(l.id, top = false) }
         act("Subir") { Studio.moveLayer(l.id, 1) }
         act("Descer") { Studio.moveLayer(l.id, -1) }
         act("Cantos") {
@@ -683,6 +730,9 @@ class StudioActivity : AppCompatActivity() {
         act("Espelhar") { Studio.updateLayer(l.id) { it.copy(mirror = !it.mirror) } }
         act(if (l.fill) "Esticar" else "Recortar") { Studio.updateLayer(l.id) { it.copy(fill = !it.fill) } }
         if (l.type == SourceType.TEXT) act("Editar") { textDialog(l) }
+        if (l.type == SourceType.COLOR) act("Cor") {
+            pickColor("Cor de fundo", l.color) { c -> Prefs.setLastColor(this, c); Studio.updateLayer(l.id, sources = true) { it.copy(color = c, name = "Fundo ${hex(c)}") } }
+        }
         if (l.type == SourceType.REMOTE_CAMERA) act("IP") { remoteDialog(l) }
         act("Remover") { Studio.removeLayer(l.id) }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -700,6 +750,36 @@ class StudioActivity : AppCompatActivity() {
             })
         }, LinearLayout.LayoutParams(0, -2, 1f))
         box.addView(op)
+
+        // Ajuste fino: setas movem pouco a pouco; controle de tamanho mantém a proporção.
+        val fine = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), 0, 0, dp(4)) }
+        fun nudge(sym: String, dx: Float, dy: Float) {
+            fine.addView(MaterialButton(this, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
+                text = sym; textSize = 16f; minWidth = 0; minimumWidth = 0; setPadding(dp(12), 0, dp(12), 0)
+                setOnClickListener { Studio.updateLayer(l.id, notify = false) { it.copy(x = it.x + dx, y = it.y + dy) } }
+            })
+        }
+        val step = 0.0025f
+        nudge("◀", -step, 0f); nudge("▲", 0f, -step); nudge("▼", 0f, step); nudge("▶", step, 0f)
+        fine.addView(TextView(this).apply { text = "Tamanho"; setTextColor(Color.parseColor("#9A9DA6")); textSize = 13f; setPadding(dp(8), 0, 0, 0) })
+        fine.addView(SeekBar(this).apply {
+            max = 200; progress = (l.w * 200).toInt().coerceIn(4, 200)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar, p: Int, u: Boolean) {
+                    if (!u) return
+                    Studio.updateLayer(l.id, save = false, notify = false) {
+                        val nw = (p / 200f).coerceAtLeast(0.02f)
+                        val nh = nw * it.h / it.w
+                        val cx = it.x + it.w / 2
+                        val cy = it.y + it.h / 2
+                        it.copy(x = cx - nw / 2, y = cy - nh / 2, w = nw, h = nh)
+                    }
+                }
+                override fun onStartTrackingTouch(s: SeekBar) {}
+                override fun onStopTrackingTouch(s: SeekBar) { Studio.save() }
+            })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        box.addView(fine)
         return box
     }
 
@@ -868,16 +948,23 @@ class StudioActivity : AppCompatActivity() {
             setSelection(textColors.indexOfFirst { it.second == (existing?.color ?: Color.WHITE) }.coerceAtLeast(0))
         }
         val bg = MaterialSwitch(this).apply { text = "Fundo escuro"; isChecked = (existing?.bgColor ?: 0) != 0 }
+        var customColor: Int? = existing?.color?.takeIf { c -> textColors.none { it.second == c } }
+        val other = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            isAllCaps = false
+            text = customColor?.let { "Cor: ${hex(it)}" } ?: "Outra cor…"
+            setOnClickListener { pickColor("Cor do texto", customColor ?: Color.WHITE) { c -> customColor = c; text = "Cor: ${hex(c)}" } }
+        }
         box.addView(input)
         box.addView(size)
         box.addView(color)
+        box.addView(other)
         box.addView(bg)
         MaterialAlertDialogBuilder(this).setTitle("Texto").setView(box)
             .setPositiveButton("OK") { _, _ ->
                 val t = input.text.toString()
                 if (t.isBlank()) return@setPositiveButton
                 val ts = textSizes[size.selectedItemPosition].second
-                val c = textColors[color.selectedItemPosition].second
+                val c = customColor ?: textColors[color.selectedItemPosition].second
                 val b = if (bg.isChecked) 0xB3000000.toInt() else 0
                 val bmp = TextRenderer.render(t, ts, c, b)
                 val w = bmp.width / 1280f
@@ -894,19 +981,98 @@ class StudioActivity : AppCompatActivity() {
             .setNegativeButton("Cancelar", null).show()
     }
 
+    private fun hex(c: Int) = String.format("#%06X", 0xFFFFFF and c)
+
+    /** Fundo de cor: sempre atrás de tudo e ocupando a cena inteira. */
     private fun colorDialog() {
-        val colors = listOf("Preto" to Color.BLACK, "Branco" to Color.WHITE, "Grafite" to Color.parseColor("#1F2228"),
-            "Azul" to Color.parseColor("#0D2A4A"), "Verde (chroma)" to Color.parseColor("#00B140"))
-        MaterialAlertDialogBuilder(this).setTitle("Cor de fundo").setItems(colors.map { it.first }.toTypedArray()) { _, w ->
-            Studio.addLayer(Layer(type = SourceType.COLOR, name = "Cor: ${colors[w].first}", color = colors[w].second), atBottom = true)
-        }.show()
+        pickColor("Cor de fundo", Prefs.lastColor(this)) { c ->
+            Prefs.setLastColor(this, c)
+            Studio.addLayer(Layer(type = SourceType.COLOR, name = "Fundo ${hex(c)}", color = c, x = 0f, y = 0f, w = 1f, h = 1f), atBottom = true)
+        }
+    }
+
+    /** Seletor de cor livre: matiz, saturação, brilho, código #HEX e atalhos. */
+    private fun pickColor(title: String, initial: Int, onPick: (Int) -> Unit) {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(initial, hsv)
+        var updating = false
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(8), dp(22), 0) }
+        val swatch = View(this).apply {
+            background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(initial) }
+        }
+        val hexField = EditText(this).apply { setText(hex(initial)); textSize = 16f }
+        fun bar(max: Int, value: Int) = SeekBar(this).apply { this.max = max; progress = value }
+        val hue = bar(360, hsv[0].toInt())
+        val sat = bar(100, (hsv[1] * 100).toInt())
+        val bri = bar(100, (hsv[2] * 100).toInt())
+        hue.progressDrawable = android.graphics.drawable.GradientDrawable(
+            android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+            IntArray(7) { Color.HSVToColor(floatArrayOf(it * 60f, 1f, 1f)) }
+        ).apply { cornerRadius = dp(6).toFloat() }
+        fun apply(fromHex: Boolean) {
+            val c = Color.HSVToColor(hsv)
+            (swatch.background as android.graphics.drawable.GradientDrawable).setColor(c)
+            if (!fromHex) { updating = true; hexField.setText(hex(c)); updating = false }
+        }
+        val listener = object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar, p: Int, u: Boolean) {
+                if (!u) return
+                hsv[0] = hue.progress.toFloat(); hsv[1] = sat.progress / 100f; hsv[2] = bri.progress / 100f
+                apply(false)
+            }
+            override fun onStartTrackingTouch(s: SeekBar) {}
+            override fun onStopTrackingTouch(s: SeekBar) {}
+        }
+        hue.setOnSeekBarChangeListener(listener); sat.setOnSeekBarChangeListener(listener); bri.setOnSeekBarChangeListener(listener)
+        fun setColor(c: Int) {
+            Color.colorToHSV(c, hsv)
+            hue.progress = hsv[0].toInt(); sat.progress = (hsv[1] * 100).toInt(); bri.progress = (hsv[2] * 100).toInt()
+            apply(false)
+        }
+        hexField.addTextChangedListener(object : android.text.TextWatcher {
+            override fun afterTextChanged(e: android.text.Editable?) {
+                if (updating) return
+                val t = e.toString().trim().removePrefix("#")
+                if (t.length == 6) try {
+                    val c = Color.parseColor("#$t")
+                    Color.colorToHSV(c, hsv)
+                    hue.progress = hsv[0].toInt(); sat.progress = (hsv[1] * 100).toInt(); bri.progress = (hsv[2] * 100).toInt()
+                    apply(true)
+                } catch (_: Exception) {}
+            }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        })
+        val presets = listOf("#000000", "#FFFFFF", "#1F2228", "#3A3D45", "#0D2A4A", "#1E3A8A", "#00B140", "#0047BB",
+            "#FF4D4F", "#FFD54F", "#F97316", "#8B5CF6", "#EC4899", "#14B8A6")
+        val row = LinearLayout(this)
+        for (p in presets) {
+            val c = Color.parseColor(p)
+            row.addView(View(this).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(c); setStroke(dp(1), Color.parseColor("#55FFFFFF"))
+                }
+                setOnClickListener { setColor(c) }
+            }, LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(8) })
+        }
+        box.addView(swatch, LinearLayout.LayoutParams(-1, dp(56)))
+        box.addView(hexField)
+        box.addView(label("Matiz")); box.addView(hue)
+        box.addView(label("Saturação")); box.addView(sat)
+        box.addView(label("Brilho")); box.addView(bri)
+        box.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row); setPadding(0, dp(14), 0, 0) })
+        MaterialAlertDialogBuilder(this).setTitle(title).setView(android.widget.ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Usar cor") { _, _ -> onPick(Color.HSVToColor(hsv)) }
+            .setNegativeButton("Cancelar", null).show()
     }
 
     // ---------- Áudio ----------
 
     private fun showAudio() {
         val e = engine ?: return
-        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(12), dp(22), dp(28)) }
+        if (panel == PANEL_AUDIO) { closePanel(); return }
+        openPanel(PANEL_AUDIO, "Áudio")
+        val body = sideBody
 
         fun title(t: String) = TextView(this).apply { text = t; textSize = 15f; setTextColor(Color.WHITE); setPadding(0, dp(12), 0, dp(6)) }
         fun meter() = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -971,9 +1137,6 @@ class StudioActivity : AppCompatActivity() {
         body.addView(sysMeter, LinearLayout.LayoutParams(-1, dp(6)).apply { topMargin = dp(10) })
         body.addView(volume(e.audio.sysGain) { e.audio.sysGain = it })
 
-        val sheet = BottomSheetDialog(this)
-        sheet.setContentView(android.widget.ScrollView(this).apply { addView(body) })
-        sheet.window?.setDimAmount(0f)
         val meters = object : Runnable {
             override fun run() {
                 micMeter.progress = (e.audio.micLevel * 100).toInt()
@@ -981,9 +1144,8 @@ class StudioActivity : AppCompatActivity() {
                 ui.postDelayed(this, 80)
             }
         }
-        sheet.setOnShowListener { ui.post(meters) }
-        sheet.setOnDismissListener { ui.removeCallbacks(meters) }
-        sheet.show()
+        audioMeters = meters
+        ui.post(meters)
     }
 
     // ---------- Conta do YouTube ----------

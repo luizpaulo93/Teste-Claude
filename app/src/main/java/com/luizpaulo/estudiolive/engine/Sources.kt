@@ -224,6 +224,8 @@ class RemoteCameraSource(private val host: String) : OesSource("remote:$host") {
     private var thread: Thread? = null
     private var decoder: MediaCodec? = null
     private var waitKey = true
+    private var out: java.io.OutputStream? = null
+    private var lastKeyReq = 0L
     private var frameW = 1280
     private var frameH = 720
 
@@ -239,6 +241,10 @@ class RemoteCameraSource(private val host: String) : OesSource("remote:$host") {
                 socket = s
                 s.connect(InetSocketAddress(host, Proto.PORT), 4000)
                 s.tcpNoDelay = true
+                s.soTimeout = 5000 // se o celular sumir, reconecta
+                s.keepAlive = true
+                s.receiveBufferSize = 1 shl 20
+                out = s.getOutputStream()
                 RemoteStatus.connected[host] = true
                 val inp = DataInputStream(BufferedInputStream(s.getInputStream(), 1 shl 16))
                 while (running) {
@@ -288,10 +294,11 @@ class RemoteCameraSource(private val host: String) : OesSource("remote:$host") {
             Proto.VIDEO, Proto.VIDEO_KEY -> {
                 val d = decoder ?: return
                 if (waitKey) {
-                    if (type != Proto.VIDEO_KEY) return
+                    if (type != Proto.VIDEO_KEY) { requestKey(); return }
                     waitKey = false
                 }
                 val idx = d.dequeueInputBuffer(20_000)
+                if (idx < 0) { waitKey = true; requestKey(); return } // quadro perdido: pede um completo
                 if (idx >= 0) {
                     val b = d.getInputBuffer(idx) ?: return
                     b.clear()
@@ -309,6 +316,14 @@ class RemoteCameraSource(private val host: String) : OesSource("remote:$host") {
             Proto.AUDIO -> RemoteAudioHub.push(host, data)
             Proto.DELAY -> if (data.size >= 4) RemoteStatus.delayMs[host] = java.nio.ByteBuffer.wrap(data).int
         }
+    }
+
+    /** Pede ao celular um quadro completo (no máximo 1 por segundo). */
+    private fun requestKey() {
+        val now = System.nanoTime()
+        if (now - lastKeyReq < 1_000_000_000L) return
+        lastKeyReq = now
+        try { out?.write('K'.code); out?.flush() } catch (_: Exception) {}
     }
 
     private fun releaseDecoder() {

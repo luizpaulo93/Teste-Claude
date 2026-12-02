@@ -90,8 +90,28 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
         return if (vertical) Size(short, long) else Size(long, short)
     }
 
+    private var lastRestartNs = 0L
+
+    /** A câmera já está aberta com estes ajustes? (ao voltar para o app, não reinicia) */
+    fun isRunning(id: String, quality: Int, vertical: Boolean) =
+        camera != null && cameraId == id && this.quality == quality && this.vertical == vertical
+
+    /** Chamado a cada segundo: se a câmera parou de mandar imagem por 3 s, reabre. */
+    fun watchdog() {
+        val id = cameraId ?: return
+        val now = System.nanoTime()
+        val last = maxOf(processor.lastCamFrameNs, lastRestartNs)
+        if (now - last > 3_000_000_000L) {
+            lastRestartNs = now
+            android.util.Log.w("CameraSender", "câmera parada — reabrindo")
+            try { startCamera(id, quality, vertical, displayRotation) } catch (_: Exception) {}
+        }
+    }
+
+    @Synchronized
     @SuppressLint("MissingPermission")
     fun startCamera(id: String, quality: Int, vertical: Boolean, displayRotation: Int) {
+        lastRestartNs = System.nanoTime()
         stopCamera()
         this.quality = quality
         this.vertical = vertical
@@ -130,8 +150,8 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
                 }
             }
 
-            override fun onDisconnected(cam: CameraDevice) { cam.close() }
-            override fun onError(cam: CameraDevice, error: Int) { cam.close() }
+            override fun onDisconnected(cam: CameraDevice) { cam.close(); if (camera === cam) camera = null }
+            override fun onError(cam: CameraDevice, error: Int) { cam.close(); if (camera === cam) camera = null }
         }, camHandler)
     }
 
@@ -205,8 +225,9 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
         if (choice == "none") return
         audioRunning = true
         audioThread = thread(name = "phone-mic") {
+          val dn = if (denoise) Denoiser() else null
+          while (audioRunning) {
             var rec: android.media.AudioRecord? = null
-            val dn = if (denoise) Denoiser() else null
             try {
                 rec = AudioFactory.mic(Mics.device(ctx, choice))
                 if (denoise && dn?.active != true) AudioFactory.platformNoiseSuppressor(rec)
@@ -240,8 +261,11 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
             } finally {
                 try { rec?.stop() } catch (_: Exception) {}
                 try { rec?.release() } catch (_: Exception) {}
-                dn?.release()
             }
+            // O Android interrompeu o microfone (outro app, troca de fone…): reabre.
+            if (audioRunning) try { Thread.sleep(400) } catch (_: InterruptedException) {}
+          }
+          dn?.release()
         }
     }
 

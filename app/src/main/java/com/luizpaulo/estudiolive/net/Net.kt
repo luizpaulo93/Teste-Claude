@@ -34,6 +34,18 @@ class ClientConn(private val socket: Socket, private val onNeedKey: () -> Unit) 
     val address: String = socket.inetAddress?.hostAddress ?: ""
 
     init {
+        // O estúdio pode pedir um quadro completo (byte 'K') quando perde imagem.
+        thread(name = "client-in") {
+            try {
+                val inp = socket.getInputStream()
+                while (alive) {
+                    val b = inp.read()
+                    if (b < 0) break
+                    if (b == 'K'.code) onNeedKey()
+                }
+            } catch (_: Exception) {
+            }
+        }
         thread(name = "client-out") {
             try {
                 val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 1 shl 16))

@@ -45,6 +45,10 @@ class Engine(private val ctx: Context) {
     @Volatile var showSelection = true
     /** Modo de corte: as alças cortam a imagem em vez de redimensionar. */
     @Volatile var cropMode = false
+    /** Linhas-guia de alinhamento (só na prévia). -1 = sem guia. */
+    @Volatile var guideX = -1f
+    @Volatile var guideY = -1f
+    private var encodeTick = false
     @Volatile var canvasW = 1280; private set
     @Volatile var canvasH = 720; private set
 
@@ -221,7 +225,7 @@ class Engine(private val ctx: Context) {
         } catch (e: Exception) {
             Log.e(TAG, "render", e)
         }
-        val period = 1_000_000_000L / FPS
+        val period = 1_000_000_000L / PREVIEW_FPS
         if (nextFrameNs == 0L || now - nextFrameNs > period * 4) nextFrameNs = now
         nextFrameNs += period
         val delay = max(0L, (nextFrameNs - System.nanoTime()) / 1_000_000)
@@ -235,7 +239,10 @@ class Engine(private val ctx: Context) {
             if (s is LocalCameraSource) s.watchdog(now)
         }
         val layers = program
+        // Prévia a 60 quadros/s (mais responsiva); gravação e live a 30.
+        encodeTick = !encodeTick
         for (out in arrayOf(streamOut, recOut)) {
+            if (!encodeTick) break
             if (out == null || out.surface == EGL14.EGL_NO_SURFACE) continue
             egl.makeCurrent(out.surface)
             GLES20.glViewport(0, 0, out.w, out.h)
@@ -313,6 +320,17 @@ class Engine(private val ctx: Context) {
             renderer.draw(s.isOes, s.texId, l.x, l.y, l.w, l.h, tmpM, s.texMatrix, s.pack, o, o, o, o, rx, ry)
         }
         if (selection) {
+            // Contorno da cena (guia — não aparece na live nem na gravação)
+            val ox = 1.5f / vpW
+            val oy = 1.5f / vpH
+            renderer.solid(0f, 0f, 1f, oy, 1f, 1f, 1f, 0.35f)
+            renderer.solid(0f, 1f - oy, 1f, oy, 1f, 1f, 1f, 0.35f)
+            renderer.solid(0f, 0f, ox, 1f, 1f, 1f, 1f, 0.35f)
+            renderer.solid(1f - ox, 0f, ox, 1f, 1f, 1f, 1f, 0.35f)
+            val gx = guideX
+            val gy = guideY
+            if (gx >= 0f) renderer.solid((gx - ox).coerceIn(0f, 1f - 2 * ox), 0f, 2 * ox, 1f, 0.2f, 0.85f, 1f, 0.9f)
+            if (gy >= 0f) renderer.solid(0f, (gy - oy).coerceIn(0f, 1f - 2 * oy), 1f, 2 * oy, 0.2f, 0.85f, 1f, 0.9f)
             val sel = layers.firstOrNull { it.id == selectedId && it.visible }
             if (sel != null) {
                 val tx = 3f / vpW
@@ -586,6 +604,7 @@ class Engine(private val ctx: Context) {
 
     companion object {
         const val FPS = 30
+        const val PREVIEW_FPS = 60
         const val MAIN = "main"
         const val FLOAT = "float"
 

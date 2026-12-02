@@ -107,6 +107,17 @@ object Studio {
         commit()
     }
 
+    /** Leva a camada para o topo (por cima de tudo) ou para o fundo (atrás de tudo). */
+    fun moveLayerTo(id: String, top: Boolean) {
+        val list = current().layers.toMutableList()
+        val i = list.indexOfFirst { it.id == id }
+        if (i < 0) return
+        val l = list.removeAt(i)
+        if (top) list.add(l) else list.add(0, l)
+        setLayers(list)
+        commit()
+    }
+
     fun hitTest(x: Float, y: Float): Layer? = current().layers.lastOrNull { it.visible && it.contains(x, y) }
 
     fun save() = commit()

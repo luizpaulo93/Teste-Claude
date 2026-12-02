@@ -58,6 +58,11 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <service
+            android:name=".camera.CameraService"
+            android:exported="false"
+            android:foregroundServiceType="camera|microphone" />
+
+        <service
             android:name=".studio.StudioService"
             android:exported="false"
             android:foregroundServiceType="camera|microphone|mediaProjection" />

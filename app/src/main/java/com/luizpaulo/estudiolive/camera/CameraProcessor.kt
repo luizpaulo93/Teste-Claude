@@ -245,6 +245,9 @@ void main() {
     /** Atraso atual da imagem (para atrasar o áudio igual). */
     @Volatile var delayNs = 0L
         private set
+    /** Hora do último quadro recebido da câmera (para o vigia reabrir se travar). */
+    @Volatile var lastCamFrameNs = 0L
+        private set
     /** Avisado quando o atraso muda (ms), para sincronizar o áudio no tablet. */
     var onDelay: ((Int) -> Unit)? = null
     private var lastReportedDelayMs = -1
@@ -505,6 +508,7 @@ void main() {
             camST.getTransformMatrix(stM)
             val b = base ?: return
             val now = System.nanoTime()
+            lastCamFrameNs = now
 
             // 1) câmera -> imagem em pé, na orientação e proporção de saída
             b.bind()

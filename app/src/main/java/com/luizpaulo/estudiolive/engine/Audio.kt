@@ -88,6 +88,7 @@ class RecordInput(private val factory: () -> AudioRecord, private val denoise: B
     override fun start() {
         running = true
         t = thread(name = "audio-in") {
+          while (running) {
             var rec: AudioRecord? = null
             var dn: Denoiser? = null
             try {
@@ -128,6 +129,9 @@ class RecordInput(private val factory: () -> AudioRecord, private val denoise: B
                 try { rec?.release() } catch (_: Exception) {}
                 dn?.release()
             }
+            // Interrompido pelo sistema (outro app, troca de fone…): reabre.
+            if (running) try { Thread.sleep(400) } catch (_: InterruptedException) {}
+          }
         }
     }
 

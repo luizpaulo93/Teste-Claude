@@ -30,6 +30,8 @@ class StudioService : Service() {
         private set
     lateinit var controls: FloatingControls
         private set
+    private var wake: android.os.PowerManager.WakeLock? = null
+    private var wifi: android.net.wifi.WifiManager.WifiLock? = null
 
     /** Saiu do app: mostra a webcam e o botão de controle por cima dos outros apps. */
     fun showOverlays() {
@@ -49,6 +51,16 @@ class StudioService : Service() {
             nm.createNotificationChannel(NotificationChannel(CHANNEL, "Estúdio", NotificationManager.IMPORTANCE_LOW))
         }
         startFg(false)
+        try {
+            wake = getSystemService(android.os.PowerManager::class.java)
+                .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "EstudioLive:studio").apply { acquire() }
+        } catch (_: Exception) {}
+        try {
+            val mode = if (Build.VERSION.SDK_INT >= 29) android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            else @Suppress("DEPRECATION") android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifi = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+                .createWifiLock(mode, "EstudioLive:studio").apply { setReferenceCounted(false); acquire() }
+        } catch (_: Exception) {}
         Studio.init(this)
         engine = Engine(this)
         floating = FloatingCamera(this)
@@ -135,6 +147,8 @@ class StudioService : Service() {
     }
 
     override fun onDestroy() {
+        try { wake?.release() } catch (_: Exception) {}
+        try { wifi?.release() } catch (_: Exception) {}
         hideOverlays()
         instance = null
         Studio.engine = null

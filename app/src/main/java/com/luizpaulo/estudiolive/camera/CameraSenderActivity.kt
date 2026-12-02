@@ -27,7 +27,6 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.luizpaulo.estudiolive.R
-import com.luizpaulo.estudiolive.net.PhoneAnnouncer
 import com.luizpaulo.estudiolive.util.Mics
 import com.luizpaulo.estudiolive.util.Net
 import com.luizpaulo.estudiolive.util.Prefs
@@ -36,12 +35,27 @@ class CameraSenderActivity : AppCompatActivity() {
     private lateinit var texture: TextureView
     private lateinit var pill: TextView
     private lateinit var dim: View
-    private lateinit var sender: CameraSender
-    private lateinit var announcer: PhoneAnnouncer
+    /** A câmera vive no serviço (continua com o app fechado ou a tela apagada). */
+    private val sender: CameraSender? get() = CameraService.instance?.sender
+    private val ui = android.os.Handler(android.os.Looper.getMainLooper())
     private var cameras: List<Pair<String, String>> = emptyList()
     private var camIndex = 0
     private var connected = false
     private var previewSurface: Surface? = null
+    private var prevW = 0
+    private var prevH = 0
+
+    /** Liga a tela ao serviço da câmera (espera o serviço subir). */
+    private fun attach() {
+        val svc = CameraService.instance
+        if (svc == null) { ui.postDelayed({ attach() }, 60); return }
+        svc.onStatus = { ok -> runOnUiThread { connected = ok; updatePill() } }
+        connected = svc.connected
+        updatePill()
+        applyEffects()
+        if (previewSurface != null) svc.sender.processor.setPreview(previewSurface, prevW, prevH)
+        startCamera(force = false)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,28 +82,25 @@ class CameraSenderActivity : AppCompatActivity() {
         } catch (e: Exception) {
             emptyList()
         }
-        camIndex = cameras.indexOfFirst { it.second.startsWith("Traseira") }.coerceAtLeast(0)
+        camIndex = Prefs.camIndex(this).takeIf { it in cameras.indices }
+            ?: cameras.indexOfFirst { it.second.startsWith("Traseira") }.coerceAtLeast(0)
 
-        sender = CameraSender(this) { ok, _ -> runOnUiThread { connected = ok; updatePill() } }
-        applyEffects()
-        sender.startServer()
-        sender.startMic(Prefs.camMic(this), Prefs.camDenoise(this))
-        announcer = PhoneAnnouncer(this, "Celular " + Build.MODEL)
-        announcer.start()
+        androidx.core.content.ContextCompat.startForegroundService(this, android.content.Intent(this, CameraService::class.java))
 
         texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) {
                 previewSurface = Surface(s)
-                sender.processor.setPreview(previewSurface, w, h)
-                startCamera()
+                prevW = w; prevH = h
+                attach()
             }
 
             override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) {
-                sender.processor.setPreview(previewSurface, w, h)
+                prevW = w; prevH = h
+                sender?.processor?.setPreview(previewSurface, w, h)
             }
 
             override fun onSurfaceTextureDestroyed(s: SurfaceTexture): Boolean {
-                sender.processor.setPreview(null, 0, 0)
+                sender?.processor?.setPreview(null, 0, 0)
                 previewSurface?.release()
                 previewSurface = null
                 return true
@@ -99,8 +110,20 @@ class CameraSenderActivity : AppCompatActivity() {
         }
 
         findViewById<View>(R.id.btnSwitch).setOnClickListener {
-            if (cameras.size > 1) { camIndex = (camIndex + 1) % cameras.size; startCamera() }
+            if (cameras.size > 1) { camIndex = (camIndex + 1) % cameras.size; Prefs.setCamIndex(this, camIndex); startCamera(force = true) }
         }
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (CameraService.instance?.connected == true) {
+                    // Ligado ao estúdio: não derruba a câmera, só sai da tela.
+                    Toast.makeText(this@CameraSenderActivity, "A câmera continua enviando para o estúdio.", Toast.LENGTH_SHORT).show()
+                    moveTaskToBack(true)
+                } else {
+                    stopService(android.content.Intent(this@CameraSenderActivity, CameraService::class.java))
+                    finish()
+                }
+            }
+        })
         findViewById<View>(R.id.btnSettings).setOnClickListener { showSettings() }
         findViewById<View>(R.id.btnDim).setOnClickListener { setDim(true) }
         dim.setOnClickListener { setDim(false) }
@@ -116,6 +139,7 @@ class CameraSenderActivity : AppCompatActivity() {
     }
 
     private fun applyEffects() {
+        val sender = sender ?: return
         sender.setEffects(Prefs.camBg(this), Prefs.camBeauty(this), Prefs.camBright(this), Prefs.camMirror(this),
             Prefs.camEdge(this), Prefs.camBlur(this), Prefs.camPro(this) && !Matting.isDisabled(this))
     }
@@ -139,10 +163,16 @@ class CameraSenderActivity : AppCompatActivity() {
         return windowManager.defaultDisplay.rotation
     }
 
-    private fun startCamera() {
-        if (cameras.isEmpty() || previewSurface == null) return
+    /** Abre a câmera. Ao voltar para o app (force = false) e ela já estiver rodando, só continua. */
+    private fun startCamera(force: Boolean = true) {
+        val sender = sender ?: return
+        if (cameras.isEmpty()) return
+        val id = cameras[camIndex].first
+        val q = Prefs.camQuality(this)
+        val v = Prefs.camVertical(this)
+        if (!force && sender.isRunning(id, q, v)) return
         try {
-            sender.startCamera(cameras[camIndex].first, Prefs.camQuality(this), Prefs.camVertical(this), displayRotation())
+            sender.startCamera(id, q, v, displayRotation())
         } catch (e: Exception) {
             Toast.makeText(this, "Erro na câmera: ${e.message}", Toast.LENGTH_LONG).show()
         }
@@ -150,7 +180,7 @@ class CameraSenderActivity : AppCompatActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        texture.post { sender.updateRotation(displayRotation()) }
+        texture.post { sender?.updateRotation(displayRotation()) }
     }
 
     private fun showSettings() {
@@ -232,7 +262,7 @@ class CameraSenderActivity : AppCompatActivity() {
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(10) })
 
         body.addView(title("Câmera"))
-        body.addView(spinner(cameras.map { it.second }, camIndex) { camIndex = it; startCamera() })
+        body.addView(spinner(cameras.map { it.second }, camIndex) { camIndex = it; Prefs.setCamIndex(this, it); startCamera() })
         val qualities = listOf(720, 1080)
         body.addView(title("Qualidade"))
         body.addView(toggle(listOf("720p", "1080p"), qualities.indexOf(Prefs.camQuality(this)).coerceAtLeast(0)) {
@@ -243,14 +273,14 @@ class CameraSenderActivity : AppCompatActivity() {
         body.addView(title("Microfone"))
         body.addView(spinner(mics.map { it.second }, mics.indexOfFirst { it.first == Prefs.camMic(this) }) {
             Prefs.setCamMic(this, mics[it].first)
-            sender.startMic(mics[it].first, Prefs.camDenoise(this))
+            sender?.startMic(mics[it].first, Prefs.camDenoise(this))
         })
         body.addView(MaterialSwitch(this).apply {
             text = "Redução de ruído (IA)"
             isChecked = Prefs.camDenoise(this@CameraSenderActivity)
             setOnCheckedChangeListener { _, on ->
                 Prefs.setCamDenoise(this@CameraSenderActivity, on)
-                sender.startMic(Prefs.camMic(this@CameraSenderActivity), on)
+                sender?.startMic(Prefs.camMic(this@CameraSenderActivity), on)
             }
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(10) })
 
@@ -261,8 +291,8 @@ class CameraSenderActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        announcer.stop()
-        sender.release()
+        CameraService.instance?.onStatus = null
+        sender?.processor?.setPreview(null, 0, 0)
         super.onDestroy()
     }
 }
