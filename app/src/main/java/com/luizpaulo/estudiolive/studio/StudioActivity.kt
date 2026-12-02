@@ -747,7 +747,9 @@ class StudioActivity : AppCompatActivity() {
             else -> {}
         }
         if (l.temp) act("▶ Mostrar") { Studio.show(l) }
-        if (l.type == SourceType.VIDEO || l.type == SourceType.IMAGE || l.type == SourceType.LOCAL_CAMERA || l.type == SourceType.REMOTE_CAMERA)
+        // Chroma key é por camada: só a camada escolhida é afetada.
+        if (l.type == SourceType.VIDEO || l.type == SourceType.IMAGE || l.type == SourceType.SCREEN ||
+            l.type == SourceType.LOCAL_CAMERA || l.type == SourceType.REMOTE_CAMERA)
             act(if (l.chroma) "Chroma ✓" else "Chroma key") { chromaDialog(l) }
         act("Aparição") { appearDialog(l) }
         act("Cantos") {
