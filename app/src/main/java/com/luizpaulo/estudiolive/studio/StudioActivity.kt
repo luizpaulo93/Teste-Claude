@@ -262,6 +262,12 @@ class StudioActivity : AppCompatActivity() {
             btnRec.setIconResource(if (e?.recorder != null) R.drawable.ic_stop else R.drawable.ic_rec)
             if (StudioService.instance == null && engine != null) { finish(); return }
             if (e != null) autoAspect(e)
+            if (sourcesBody != null && panel == PANEL_SOURCES) {
+                val sig = sourcesSig()
+                if (sig != lastSourcesSig) fillSources()
+                val layers = Studio.current().layers
+                for ((id, tv) in timerViews) layers.firstOrNull { it.id == id }?.let { tv.text = label(it) }
+            }
             ui.postDelayed(this, 500)
         }
     }
@@ -665,13 +671,16 @@ class StudioActivity : AppCompatActivity() {
         val groups = Studio.groups()
         if (groups.isNotEmpty()) {
             val row = LinearLayout(this)
-            for (g in groups) row.addView(MaterialButton(this).apply {
-                text = "▶ $g"; isAllCaps = false; textSize = 13f
-                setOnClickListener { Studio.trigger(g) }
-            }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-            body.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row); setPadding(0, dp(6), 0, 0) })
+            for (g in groups) {
+                val on = Studio.isGroupShowing(g)
+                row.addView(miniBtn((if (on) "■ " else "▶ ") + g, on) { Studio.trigger(g); ui.postDelayed({ fillSources() }, 80) },
+                    LinearLayout.LayoutParams(-2, dp(38)).apply { marginEnd = dp(6) })
+            }
+            body.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row); setPadding(0, dp(8), 0, 0) })
         }
 
+        timerViews.clear()
+        lastSourcesSig = sourcesSig()
         val layers = Studio.current().layers.asReversed()
         if (layers.isEmpty()) {
             body.addView(TextView(this).apply {
@@ -684,24 +693,67 @@ class StudioActivity : AppCompatActivity() {
             val sel = l.id == Studio.selectedId
             val row = LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(4), dp(4), dp(4))
+                setPadding(dp(14), dp(2), dp(4), dp(2))
                 setBackgroundResource(if (sel) R.drawable.row_sel else R.drawable.row_bg)
                 setOnClickListener { cropMode = false; Studio.select(if (sel) null else l.id) }
             }
-            row.addView(TextView(this).apply {
+            val name = TextView(this).apply {
                 text = label(l)
                 setTextColor(if (l.visible) Color.WHITE else Color.parseColor("#777A82"))
                 textSize = 15f
                 maxLines = 1
-            }, LinearLayout.LayoutParams(0, -2, 1f))
-            row.addView(MaterialButton(this, null, com.google.android.material.R.attr.materialIconButtonStyle).apply {
-                setIconResource(if (l.visible) R.drawable.ic_eye else R.drawable.ic_eye_off)
-                iconTint = ColorStateList.valueOf(Color.parseColor("#EDEDED"))
-                setOnClickListener { Studio.updateLayer(l.id) { it.copy(visible = !it.visible) } }
-            })
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+            if (l.type == SourceType.TIMER) timerViews[l.id] = name
+            row.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+            // Atalhos rápidos na própria linha
+            if (l.type == SourceType.TIMER && l.timerMode != "clock") {
+                val run = Timers.isRunning(l.id)
+                row.addView(miniBtn(if (run) "⏸" else "▶", run) { Timers.toggle(l.id); fillSources() }, LinearLayout.LayoutParams(dp(40), dp(34)).apply { marginEnd = dp(4) })
+                row.addView(miniBtn("↺", false) {
+                    Timers.reset(l.id)
+                    if (l.temp && Studio.isShowing(l)) Timers.start(l.id)
+                    fillSources()
+                }, LinearLayout.LayoutParams(dp(40), dp(34)).apply { marginEnd = dp(4) })
+            }
+            if (l.temp) {
+                val on = Studio.isShowing(l)
+                row.addView(miniBtn(if (on) "Ocultar" else "Mostrar", on) { Studio.toggle(l); ui.postDelayed({ fillSources() }, 80) },
+                    LinearLayout.LayoutParams(-2, dp(34)).apply { marginEnd = dp(2) })
+            } else {
+                row.addView(MaterialButton(this, null, com.google.android.material.R.attr.materialIconButtonStyle).apply {
+                    setIconResource(if (l.visible) R.drawable.ic_eye else R.drawable.ic_eye_off)
+                    iconTint = ColorStateList.valueOf(Color.parseColor("#EDEDED"))
+                    setOnClickListener { Studio.updateLayer(l.id) { it.copy(visible = !it.visible) } }
+                })
+            }
             body.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
             if (sel) body.addView(layerActions(l))
         }
+    }
+
+    private val timerViews = HashMap<String, TextView>()
+    private var lastSourcesSig = ""
+
+    /** Muda quando algum elemento aparece/some ou um cronômetro pausa/continua. */
+    private fun sourcesSig(): String = Studio.current().layers.joinToString(",") {
+        "${it.id}:${if (it.temp && Studio.isShowing(it)) 1 else 0}${if (it.type == SourceType.TIMER && Timers.isRunning(it.id)) 1 else 0}"
+    }
+
+    /** Botão pequeno em forma de pílula (amarelo = ligado). */
+    private fun miniBtn(t: String, on: Boolean, f: () -> Unit) = TextView(this).apply {
+        text = t
+        textSize = 13f
+        gravity = Gravity.CENTER
+        maxLines = 1
+        setTextColor(if (on) Color.BLACK else Color.WHITE)
+        typeface = if (on) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(17).toFloat()
+            setColor(if (on) Color.parseColor("#FFD54F") else Color.parseColor("#2A2D35"))
+        }
+        setPadding(dp(12), 0, dp(12), 0)
+        setOnClickListener { f() }
     }
 
     private fun label(l: Layer): String = (if (l.temp) "⏱ " else "") + when (l.type) {
@@ -711,63 +763,74 @@ class StudioActivity : AppCompatActivity() {
     }
 
     private fun layerActions(l: Layer): View {
-        val row = LinearLayout(this).apply { setPadding(0, dp(4), 0, 0) }
-        fun act(t: String, f: () -> Unit) {
-            row.addView(MaterialButton(this, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
-                text = t; isAllCaps = false; textSize = 13f
-                minWidth = 0; minimumWidth = 0
-                setPadding(dp(10), 0, dp(10), 0)
-                setOnClickListener { f() }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(6), dp(4), 0) }
+        fun section(title: String, items: List<Pair<String, () -> Any?>>) {
+            if (items.isEmpty()) return
+            box.addView(TextView(this).apply {
+                text = title.uppercase(); textSize = 11f; letterSpacing = 0.08f
+                setTextColor(Color.parseColor("#8A8D96")); setPadding(dp(4), dp(8), 0, dp(4))
             })
-        }
-        act(if (cropMode) "Concluir corte" else "Cortar") {
-            cropMode = !cropMode
-            if (cropMode) toast("Arraste as alças amarelas para cortar")
-            fillSources()
-        }
-        if (l.hasCrop) act("Sem corte") { resetCrop(l) }
-        act("Proporção") { fitAspect(l) }
-        act("Menor") { resize(l, 0.85f) }
-        act("Maior") { resize(l, 1.15f) }
-        act("Canto") { nextCorner(l) }
-        act("Tela toda") { toggleFull(l) }
-        act("Para frente") { Studio.moveLayerTo(l.id, top = true) }
-        act("Para trás") { Studio.moveLayerTo(l.id, top = false) }
-        act("Subir") { Studio.moveLayer(l.id, 1) }
-        act("Descer") { Studio.moveLayer(l.id, -1) }
-        when (l.type) {
-            SourceType.TIMER -> {
-                act(if (Timers.isRunning(l.id)) "⏸ Pausar" else "▶ Iniciar") { Timers.toggle(l.id); fillSources() }
-                act("Zerar") { Timers.reset(l.id); fillSources() }
-                act("Editar") { timerDialog(l, l.temp) }
+            val g = android.widget.GridLayout(this).apply { columnCount = 4 }
+            for ((t, f) in items) {
+                val on = t.endsWith("✓")
+                g.addView(miniBtn(t, on) { f() }, android.widget.GridLayout.LayoutParams(
+                    android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED),
+                    android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f)
+                ).apply { width = 0; height = dp(36); setMargins(0, 0, dp(6), dp(6)) })
             }
-            SourceType.LOWER_THIRD -> act("Editar") { lowerThirdDialog(l) }
-            SourceType.CAPTIONS -> act("Estilo") { captionsDialog(l) }
-            SourceType.VIDEO -> act("Vídeo") { videoDialog(l) }
+            box.addView(g)
+        }
+
+        // Específicos do tipo
+        val own = ArrayList<Pair<String, () -> Any?>>()
+        when (l.type) {
+            SourceType.TIMER -> own += "Editar" to { timerDialog(l, l.temp) }
+            SourceType.LOWER_THIRD -> own += "Editar" to { lowerThirdDialog(l) }
+            SourceType.CAPTIONS -> own += "Estilo" to { captionsDialog(l) }
+            SourceType.VIDEO -> own += "Vídeo" to { videoDialog(l) }
+            SourceType.TEXT -> own += "Editar" to { textDialog(l) }
+            SourceType.COLOR -> own += "Cor" to {
+                pickColor("Cor de fundo", l.color) { c -> Prefs.setLastColor(this, c); Studio.updateLayer(l.id, sources = true) { it.copy(color = c, name = "Fundo ${hex(c)}") } }
+            }
+            SourceType.REMOTE_CAMERA -> own += "IP" to { remoteDialog(l) }
             else -> {}
         }
-        if (l.temp) act("▶ Mostrar") { Studio.show(l) }
         // Chroma key é por camada: só a camada escolhida é afetada.
         if (l.type == SourceType.VIDEO || l.type == SourceType.IMAGE || l.type == SourceType.SCREEN ||
             l.type == SourceType.LOCAL_CAMERA || l.type == SourceType.REMOTE_CAMERA)
-            act(if (l.chroma) "Chroma ✓" else "Chroma key") { chromaDialog(l) }
-        act("Aparição") { appearDialog(l) }
-        act("Cantos") {
-            val steps = listOf(0f, 0.08f, 0.18f, 0.5f)
-            val i = steps.indexOfFirst { kotlin.math.abs(it - l.corner) < 0.01f }
-            Studio.updateLayer(l.id) { it.copy(corner = steps[(i + 1) % steps.size]) }
-        }
-        act("Girar") { Studio.updateLayer(l.id) { it.copy(rotation = (it.rotation + 90) % 360) } }
-        act("Espelhar") { Studio.updateLayer(l.id) { it.copy(mirror = !it.mirror) } }
-        act(if (l.fill) "Esticar" else "Recortar") { Studio.updateLayer(l.id) { it.copy(fill = !it.fill) } }
-        if (l.type == SourceType.TEXT) act("Editar") { textDialog(l) }
-        if (l.type == SourceType.COLOR) act("Cor") {
-            pickColor("Cor de fundo", l.color) { c -> Prefs.setLastColor(this, c); Studio.updateLayer(l.id, sources = true) { it.copy(color = c, name = "Fundo ${hex(c)}") } }
-        }
-        if (l.type == SourceType.REMOTE_CAMERA) act("IP") { remoteDialog(l) }
-        act("Remover") { Studio.removeLayer(l.id) }
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        box.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row) })
+            own += (if (l.chroma) "Chroma ✓" else "Chroma") to { chromaDialog(l) }
+        own += "Aparição" to { appearDialog(l) }
+        section("Elemento", own)
+
+        section("Posição", listOfNotNull(
+            "Menor" to { resize(l, 0.85f) },
+            "Maior" to { resize(l, 1.15f) },
+            "Canto" to { nextCorner(l) },
+            "Tela toda" to { toggleFull(l) },
+            (if (cropMode) "Corte ✓" else "Cortar") to {
+                cropMode = !cropMode
+                if (cropMode) toast("Arraste as alças amarelas para cortar")
+                fillSources()
+            },
+            if (l.hasCrop) ("Sem corte" to { resetCrop(l) }) else null,
+            "Proporção" to { fitAspect(l) },
+            (if (l.fill) "Esticar" else "Recortar") to { Studio.updateLayer(l.id) { it.copy(fill = !it.fill) } },
+        ))
+
+        section("Camada", listOf(
+            "Frente" to { Studio.moveLayerTo(l.id, top = true) },
+            "Trás" to { Studio.moveLayerTo(l.id, top = false) },
+            "Subir" to { Studio.moveLayer(l.id, 1) },
+            "Descer" to { Studio.moveLayer(l.id, -1) },
+            "Girar" to { Studio.updateLayer(l.id) { it.copy(rotation = (it.rotation + 90) % 360) } },
+            (if (l.mirror) "Espelho ✓" else "Espelhar") to { Studio.updateLayer(l.id) { it.copy(mirror = !it.mirror) } },
+            "Cantos" to {
+                val steps = listOf(0f, 0.08f, 0.18f, 0.5f)
+                val i = steps.indexOfFirst { kotlin.math.abs(it - l.corner) < 0.01f }
+                Studio.updateLayer(l.id) { it.copy(corner = steps[(i + 1) % steps.size]) }
+            },
+            "Remover" to { Studio.removeLayer(l.id) },
+        ))
         val op = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, 0, dp(4)) }
         op.addView(TextView(this).apply { text = "Opacidade"; setTextColor(Color.parseColor("#9A9DA6")); textSize = 13f })
         op.addView(SeekBar(this).apply {
@@ -1069,29 +1132,47 @@ class StudioActivity : AppCompatActivity() {
     private fun captionsDialog(existing: Layer?) {
         val box = vbox()
         val font = fontSpinner(existing?.font ?: "poppinss")
-        val sizes = listOf(44f to "Pequena", 56f to "Média", 72f to "Grande")
-        val (size, sizeIds) = group(sizes.map { it.second }, sizes.indexOfFirst { it.first == (existing?.textSize ?: 56f) }.coerceAtLeast(1))
+        // Tamanho do texto ajustável (atualiza ao vivo quando a legenda já existe)
+        var ts = (existing?.textSize ?: 56f).coerceIn(24f, 120f)
+        val sizeLabel = label("Tamanho do texto: ${ts.toInt()}")
+        fun fitBox(l: Layer, t: Float): Layer {
+            val need = (t * 1.5f / 1080f / 0.78f).coerceAtMost(0.5f)
+            if (l.h >= need) return l
+            val bottom = l.y + l.h
+            return l.copy(h = need, y = (bottom - need).coerceAtLeast(0f))
+        }
+        val size = SeekBar(this).apply {
+            max = 96; progress = (ts - 24f).toInt()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, p: Int, u: Boolean) {
+                    ts = 24f + p
+                    sizeLabel.text = "Tamanho do texto: ${ts.toInt()}"
+                    if (u && existing != null) Studio.updateLayer(existing.id, save = false, notify = false) { fitBox(it.copy(textSize = ts), ts) }
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) { if (existing != null) Studio.save() }
+            })
+        }
         val color = ColorRef(existing?.color ?: Color.WHITE)
         val bg = switch("Fundo escuro atrás do texto", (existing?.bgColor ?: 0xB3000000.toInt()) != 0)
         val outline = switch("Contorno", existing?.outline ?: false)
         box.addView(label("Fonte")); box.addView(font)
-        box.addView(label("Tamanho")); box.addView(size)
+        box.addView(sizeLabel); box.addView(size)
         box.addView(colorButton("Cor", color)); box.addView(bg); box.addView(outline)
         box.addView(TextView(this).apply {
-            text = "As legendas são criadas enquanto você fala (reconhecimento de voz do Android). " +
+            text = "A legenda aparece em uma linha, enquanto você fala (reconhecimento de voz do Android). " +
                 "Na gravação, um arquivo .srt é salvo em Documentos/EstudioLive."
             textSize = 12f; setTextColor(Color.parseColor("#9A9DA6")); setPadding(0, dp(10), 0, 0)
         })
         dialog("Legendas automáticas", box) {
             val f = Fonts.all[font.selectedItemPosition].key
-            val ts = sizes[sizeIds.indexOf(size.checkedButtonId).coerceAtLeast(0)].first
             val b = if (bg.isChecked) 0xB3000000.toInt() else 0
             if (existing == null) {
                 Studio.addLayer(Layer(type = SourceType.CAPTIONS, name = "Legendas", font = f, textSize = ts, color = color.value, bgColor = b,
-                    outline = outline.isChecked, x = 0.08f, y = 0.72f, w = 0.84f, h = 0.22f, fill = false))
+                    outline = outline.isChecked, x = 0.06f, y = 0.80f, w = 0.88f, h = 0.13f, fill = false).let { fitBox(it, ts) })
                 StudioService.instance?.setCaptions(true)
             } else {
-                Studio.updateLayer(existing.id) { it.copy(font = f, textSize = ts, color = color.value, bgColor = b, outline = outline.isChecked) }
+                Studio.updateLayer(existing.id) { fitBox(it.copy(font = f, textSize = ts, color = color.value, bgColor = b, outline = outline.isChecked), ts) }
             }
         }
     }

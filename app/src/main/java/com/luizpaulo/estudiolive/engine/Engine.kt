@@ -150,13 +150,18 @@ class Engine(private val ctx: Context) {
     fun showTemp(id: String, seconds: Float) {
         val now = System.nanoTime()
         val cur = tempShow[id]
-        if (cur != null && cur[1] == Long.MAX_VALUE && seconds <= 0f) { cur[1] = now + ANIM_NS; return }
+        // Já está na tela (entrando ou parado): só renova o tempo, sem repetir a animação de entrada.
+        val start = if (cur != null && now < cur[1] - ANIM_NS) cur[0] else now
         val end = if (seconds <= 0f) Long.MAX_VALUE else now + ANIM_NS + (seconds * 1e9).toLong()
-        tempShow[id] = longArrayOf(now, end)
+        tempShow[id] = longArrayOf(start, end)
     }
 
     fun hideTemp(id: String) { tempShow[id]?.let { it[1] = minOf(it[1], System.nanoTime() + ANIM_NS) } }
-    fun isTempShowing(id: String) = tempShow.containsKey(id)
+    /** Está na tela e não está saindo. */
+    fun isTempShowing(id: String): Boolean {
+        val st = tempShow[id] ?: return false
+        return st[1] == Long.MAX_VALUE || System.nanoTime() < st[1] - ANIM_NS
+    }
 
     private fun ease(t: Float) = 1f - (1f - t) * (1f - t) * (1f - t)
 
@@ -291,6 +296,13 @@ class Engine(private val ctx: Context) {
 
     /** Antes de desenhar: atualiza textos dinâmicos e liga/desliga os vídeos conforme a cena. */
     private fun prepare(layers: List<Layer>) {
+        // Contagem rápida: fica na tela até chegar a zero (mesmo se pausar) e sai 1,5 s depois.
+        val now = System.nanoTime()
+        for (l in layers) {
+            if (!l.temp || l.type != SourceType.TIMER || l.timerMode != "down") continue
+            val st = tempShow[l.id] ?: continue
+            if (st[1] == Long.MAX_VALUE && Timers.remainingMs(l) <= 0L) st[1] = now + 1_500_000_000L + ANIM_NS
+        }
         for (l in layers) {
             if (!l.type.isDynamicText || !l.visible) continue
             (sources[l.sourceKey] as? DynamicTextSource)?.sync(l)

@@ -53,11 +53,20 @@ class FloatingCamera(private val svc: StudioService) {
         if (root != null) svc.controls.anchorTo(lp.x, lp.y, lp.width, lp.height)
     }
 
-    /** Se a cena mudar e a webcam for outra camada, a janelinha passa a mostrar essa. */
+    private var touching = false
+    private var lastRect: List<Float>? = null
+
+    /**
+     * Se a cena mudar e a webcam for outra camada, a janelinha passa a mostrar essa.
+     * Se a posição/tamanho da webcam mudar por fora (botões do popup ou do app),
+     * a janelinha acompanha.
+     */
     private val studioListener: () -> Unit = {
         val cam = StudioControl.cameraLayer()
-        if (root != null && cam?.id != layerId) {
+        val rect = cam?.let { listOf(it.x, it.y, it.w, it.h) }
+        if (root != null && !touching && (cam?.id != layerId || rect != lastRect)) {
             layerId = cam?.id
+            lastRect = rect
             svc.engine.floatLayerId = cam?.id
             if (cam != null) {
                 layerToWindow(cam)
@@ -293,6 +302,7 @@ class FloatingCamera(private val svc: StudioService) {
             scale.onTouchEvent(e)
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    touching = true
                     startX = e.rawX; startY = e.rawY; winX = lp.x; winY = lp.y
                     moved = false; scaling = false
                 }
@@ -307,9 +317,14 @@ class FloatingCamera(private val svc: StudioService) {
                     }
                 }
                 MotionEvent.ACTION_UP -> {
+                    touching = false
                     if (moved) apply(true) else svc.controls.toggle()
+                    lastRect = StudioControl.cameraLayer()?.let { listOf(it.x, it.y, it.w, it.h) }
                 }
-                MotionEvent.ACTION_CANCEL -> if (moved) apply(true)
+                MotionEvent.ACTION_CANCEL -> {
+                    touching = false
+                    if (moved) apply(true)
+                }
             }
             true
         }

@@ -120,6 +120,8 @@ object Timers {
         return if (h > 0 || forceHours) "%d:%02d:%02d".format(h, m, sec) else "%02d:%02d".format(m, sec)
     }
 
+    fun remainingMs(l: Layer): Long = l.timerSecs * 1000L - elapsedMs(l.id)
+
     fun text(l: Layer): String = when (l.timerMode) {
         "clock" -> SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         "up" -> fmt(elapsedMs(l.id), false)
@@ -151,6 +153,17 @@ object Captions {
     }
 
     fun clear() { committed = ""; partial = ""; lastUpdate = 0L }
+
+    /** Uma linha com as palavras mais recentes (vai "rolando" conforme você fala). */
+    fun line(maxChars: Int): String {
+        if (!enabled) return ""
+        if (System.currentTimeMillis() - lastUpdate > 3500) return ""
+        val all = (committed + " " + partial).trim()
+        if (all.length <= maxChars) return all
+        val tail = all.takeLast(maxChars)
+        val cut = tail.indexOf(' ')
+        return if (cut in 0..(maxChars / 3)) tail.substring(cut + 1) else tail
+    }
 
     /** Últimas linhas para mostrar (some depois de alguns segundos de silêncio). */
     fun lines(maxChars: Int, maxLines: Int = 2): List<String> {
@@ -200,7 +213,7 @@ class DynamicTextSource(private val ctx: Context, key: String) : Source(key) {
         val bh = (l.h * 1080).toInt().coerceIn(8, 1600)
         val content = when (l.type) {
             SourceType.TIMER -> Timers.text(l)
-            SourceType.CAPTIONS -> Captions.lines(maxChars(l, bw, bh)).joinToString("\n")
+            SourceType.CAPTIONS -> Captions.line(maxChars(l, bw, bh))
             else -> ""
         }
         val k = "$bw|$bh|$content|${l.text}|${l.sub}|${l.font}|${l.color}|${l.accent}|${l.bgColor}|${l.outline}|${l.glow}|${l.textSize}"
@@ -228,7 +241,8 @@ class DynamicTextSource(private val ctx: Context, key: String) : Source(key) {
         return ((bw * 0.92f) / avg).toInt().coerceIn(12, 80)
     }
 
-    private fun captionSize(l: Layer, bh: Float) = (bh / 2.9f).coerceAtMost(l.textSize * 1.5f)
+    /** Tamanho do texto da legenda (controle deslizante), limitado à altura da caixa. */
+    private fun captionSize(l: Layer, bh: Float) = (l.textSize * 1.5f).coerceAtMost(bh * 0.78f)
 
     private fun drawTimer(c: Canvas, l: Layer, time: String, w: Float, h: Float) {
         val label = l.text.trim()

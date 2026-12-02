@@ -31,7 +31,7 @@ object StudioControl {
         val layers = Studio.current().layers
         val isCam = { l: Layer -> l.type == SourceType.REMOTE_CAMERA || l.type == SourceType.LOCAL_CAMERA }
         Studio.selected()?.let { if (isCam(it)) return it }
-        return layers.lastOrNull { it.visible && isCam(it) }
+        return layers.lastOrNull { it.visible && isCam(it) } ?: layers.lastOrNull(isCam)
     }
 
     fun toggle(ctx: Context, action: String) {

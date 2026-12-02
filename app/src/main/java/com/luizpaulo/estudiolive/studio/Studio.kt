@@ -39,16 +39,36 @@ object Studio {
         if (l.type == SourceType.TIMER && l.timerMode == "down") {
             com.luizpaulo.estudiolive.engine.Timers.reset(l.id)
             com.luizpaulo.estudiolive.engine.Timers.start(l.id)
-            e.showTemp(l.id, l.timerSecs + 1.5f)
+            e.showTemp(l.id, 0f) // fica até zerar (o motor tira da tela no fim)
         } else {
             e.showTemp(l.id, l.duration)
         }
     }
 
-    /** Dispara todos os elementos de um atalho de uma vez. */
-    fun trigger(group: String) {
-        current().layers.filter { it.temp && it.group == group }.forEach { show(it) }
+    /** Esconde o elemento. Contagem rápida zera e volta ao tempo original. */
+    fun hide(l: Layer) {
+        engine?.hideTemp(l.id)
+        if (l.type == SourceType.TIMER && l.timerMode == "down") com.luizpaulo.estudiolive.engine.Timers.reset(l.id)
     }
+
+    fun isShowing(l: Layer) = engine?.isTempShowing(l.id) == true
+
+    /** Mostra se está fora, esconde se está na tela. */
+    fun toggle(l: Layer) = if (isShowing(l)) hide(l) else show(l)
+
+    /** Elementos de um atalho. */
+    fun groupLayers(group: String) = current().layers.filter { it.temp && it.group == group }
+
+    fun isGroupShowing(group: String) = groupLayers(group).any { isShowing(it) }
+
+    /** Atalho: se algum está na tela, esconde todos; senão, mostra todos de uma vez. */
+    fun trigger(group: String) {
+        val ls = groupLayers(group)
+        if (ls.any { isShowing(it) }) ls.forEach { hide(it) } else ls.forEach { show(it) }
+    }
+
+    /** Elementos temporários sem atalho (aparecem individualmente nos controles). */
+    fun loneTemps() = current().layers.filter { it.temp && it.group.isBlank() }
 
     fun init(ctx: Context) {
         if (!::store.isInitialized) store = SceneStore(ctx.applicationContext)
