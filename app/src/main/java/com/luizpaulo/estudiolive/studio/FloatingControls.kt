@@ -22,6 +22,10 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import com.luizpaulo.estudiolive.engine.Engine
 import android.widget.TextView
 import com.luizpaulo.estudiolive.R
 import com.luizpaulo.estudiolive.engine.Captions
@@ -31,9 +35,9 @@ import com.luizpaulo.estudiolive.model.SourceType
 import kotlin.math.abs
 
 /**
- * Botão flutuante (arrastável) com o controle de tudo, organizado em seções:
- * cenas · elementos · tempo · camadas · webcam · gravar/live.
- * Recolhe sozinho quando você toca fora dele.
+ * Botão flutuante (arrastável) com o controle de tudo:
+ * prévia da cena completa · cenas · elementos · tempo · camadas · webcam · gravar/live.
+ * Mover o botão NÃO mexe na câmera do vídeo. Recolhe sozinho quando você toca fora dele.
  */
 class FloatingControls(private val svc: StudioService) {
     private val wm = svc.getSystemService(WindowManager::class.java)
@@ -48,7 +52,7 @@ class FloatingControls(private val svc: StudioService) {
     private lateinit var status: TextView
     private lateinit var btnRec: ImageButton
     private lateinit var btnLive: ImageButton
-    private lateinit var btnCam: ImageButton
+    private lateinit var preview: SurfaceView
     private lateinit var btnCc: TextView
     private val timerLabels = HashMap<String, TextView>()
     private var expanded = false
@@ -66,6 +70,13 @@ class FloatingControls(private val svc: StudioService) {
         @Suppress("DEPRECATION")
         svc.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(dm)
         return dm.widthPixels to dm.heightPixels
+    }
+
+    /** Altura da prévia na proporção da cena (16:9 ou vertical), sem passar de 35% da tela. */
+    private fun previewH(): Int {
+        val e = svc.engine
+        val inner = panelW - dp(28)
+        return (inner * e.canvasH / e.canvasW.toFloat()).toInt().coerceAtMost((screen().second * 0.35f).toInt())
     }
 
     private val bs get() = dp(52)
@@ -162,10 +173,21 @@ class FloatingControls(private val svc: StudioService) {
         head.addView(iconBtn(R.drawable.ic_close, true, "Recolher", 30) { setExpanded(false) })
         panel.addView(head)
 
+        // Prévia da cena completa (exatamente o que vai para a gravação/live)
+        preview = SurfaceView(svc).apply {
+            setZOrderMediaOverlay(true)
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(h: SurfaceHolder) {}
+                override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) { svc.engine.setPreview(Engine.FLOAT, h.surface, w, hh) }
+                override fun surfaceDestroyed(h: SurfaceHolder) { svc.engine.setPreview(Engine.FLOAT, null, 0, 0) }
+            })
+        }
+        panel.addView(preview, LinearLayout.LayoutParams(-1, previewH()).apply { topMargin = dp(6); bottomMargin = dp(2) })
+
         body = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
         panel.addView(object : ScrollView(svc) {
             override fun onMeasure(w: Int, h: Int) {
-                val max = (screen().second * 0.55f).toInt()
+                val max = (screen().second * 0.42f).toInt()
                 super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(max, View.MeasureSpec.AT_MOST))
             }
         }.apply { isVerticalScrollBarEnabled = false; addView(body) })
@@ -174,14 +196,11 @@ class FloatingControls(private val svc: StudioService) {
         btnRec = iconBtn(R.drawable.ic_rec, false, "Gravar") { StudioControl.toggle(svc, StudioControl.REC) }
         btnLive = iconBtn(R.drawable.ic_live, true, "Transmitir") { StudioControl.toggle(svc, StudioControl.LIVE) }
         btnCc = chip("CC", false) { svc.setCaptions(!Captions.enabled) }
-        btnCam = iconBtn(R.drawable.ic_pip, true, "Janelinha da webcam") {
-            if (svc.floating.isShowing) svc.floating.hide() else svc.floating.show()
-        }
         val open = iconBtn(R.drawable.ic_full, true, "Abrir o app") {
             svc.startActivity(Intent(svc, StudioActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
         }
         val close = iconBtn(R.drawable.ic_close, true, "Fechar controles") { svc.hideOverlays() }
-        for (v in listOf(btnRec, btnLive, btnCc, btnCam, open, close)) {
+        for (v in listOf(btnRec, btnLive, btnCc, open, close)) {
             bar.addView(v, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(4) })
         }
         panel.addView(bar)
@@ -205,6 +224,7 @@ class FloatingControls(private val svc: StudioService) {
         Studio.removeListener(listener)
         ui.removeCallbacks(tick)
         try { wm.removeView(r) } catch (_: Exception) {}
+        svc.engine.setPreview(Engine.FLOAT, null, 0, 0)
     }
 
     fun toggle() {
@@ -214,7 +234,11 @@ class FloatingControls(private val svc: StudioService) {
     private fun setExpanded(on: Boolean) {
         expanded = on
         panel.visibility = if (on) View.VISIBLE else View.GONE
-        if (on) build()
+        if (on) {
+            svc.engine.floatLayerId = null
+            preview.layoutParams = (preview.layoutParams as LinearLayout.LayoutParams).apply { height = previewH() }
+            build()
+        }
         layoutWindow()
     }
 
@@ -323,15 +347,24 @@ class FloatingControls(private val svc: StudioService) {
             }))
         }
 
-        // Webcam: cantos e tamanho
+        // Webcam: um botão leva para o próximo canto; a barra ajusta o tamanho fino.
         val cam = StudioControl.cameraLayer()
         if (cam != null) {
             body.addView(title("Webcam"))
-            body.addView(grid(6, listOf(
-                chip("↖", false) { corner(cam, 0) }, chip("↗", false) { corner(cam, 1) },
-                chip("↙", false) { corner(cam, 2) }, chip("↘", false) { corner(cam, 3) },
-                chip("−", false) { scale(cam, 0.87f) }, chip("+", false) { scale(cam, 1.15f) },
-            )))
+            val row = LinearLayout(svc).apply { gravity = Gravity.CENTER_VERTICAL }
+            row.addView(chip("Canto " + cornerArrow(cam), false) { nextCorner(cam.id) }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
+            row.addView(SeekBar(svc).apply {
+                max = 100
+                progress = (((cam.w - 0.08f) / 0.92f) * 100).toInt().coerceIn(0, 100)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar, p: Int, u: Boolean) {
+                        if (u) Studio.updateLayer(cam.id, save = false, notify = false) { resized(it, 0.08f + p / 100f * 0.92f) }
+                    }
+                    override fun onStartTrackingTouch(sb: SeekBar) {}
+                    override fun onStopTrackingTouch(sb: SeekBar) { Studio.save() }
+                })
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            body.addView(row)
         }
         refresh()
         layoutWindow()
@@ -339,23 +372,36 @@ class FloatingControls(private val svc: StudioService) {
 
     private fun short(s: String) = s.removePrefix("Nome: ").let { if (it.length > 18) it.take(17) + "…" else it }
 
-    private fun corner(l: Layer, c: Int) {
-        val m = 0.02f
-        val x = if (c == 0 || c == 2) m else 1f - l.w - m
-        val y = if (c == 0 || c == 1) m else 1f - l.h - m
-        Studio.updateLayer(l.id) { it.copy(x = x, y = y) }
+    private fun right(l: Layer) = l.x + l.w / 2 > 0.5f
+    private fun bottom(l: Layer) = l.y + l.h / 2 > 0.5f
+    private fun cornerArrow(l: Layer) = when {
+        right(l) && bottom(l) -> "↘"
+        !right(l) && bottom(l) -> "↙"
+        !right(l) -> "↖"
+        else -> "↗"
     }
 
-    private fun scale(l: Layer, f: Float) {
-        Studio.updateLayer(l.id) {
-            val nw = (it.w * f).coerceIn(0.08f, 1f)
-            val nh = nw * it.h / it.w
-            val right = it.x + it.w / 2 > 0.5f
-            val bottom = it.y + it.h / 2 > 0.5f
-            val nx = if (right) it.x + it.w - nw else it.x
-            val ny = if (bottom) it.y + it.h - nh else it.y
-            it.copy(x = nx, y = ny, w = nw, h = nh)
+    /** Próximo canto: ↘ → ↙ → ↖ → ↗ → ↘ */
+    private fun nextCorner(id: String) {
+        val m = 0.02f
+        Studio.updateLayer(id) { l ->
+            val (nx, ny) = when {
+                right(l) && bottom(l) -> m to 1f - l.h - m
+                !right(l) && bottom(l) -> m to m
+                !right(l) -> 1f - l.w - m to m
+                else -> 1f - l.w - m to 1f - l.h - m
+            }
+            l.copy(x = nx, y = ny)
         }
+    }
+
+    /** Novo tamanho mantendo a proporção e o canto em que a câmera está. */
+    private fun resized(l: Layer, nw0: Float): Layer {
+        val nw = nw0.coerceIn(0.08f, 1f)
+        val nh = nw * l.h / l.w
+        val nx = if (right(l)) l.x + l.w - nw else l.x
+        val ny = if (bottom(l)) l.y + l.h - nh else l.y
+        return l.copy(x = nx, y = ny, w = nw, h = nh)
     }
 
     // ---------- Atualização contínua ----------
@@ -377,7 +423,6 @@ class FloatingControls(private val svc: StudioService) {
         btnRec.setImageResource(if (rec) R.drawable.ic_stop else R.drawable.ic_rec)
         btnLive.setImageResource(if (live) R.drawable.ic_live_stop else R.drawable.ic_live)
         btnLive.imageTintList = if (live) null else ColorStateList.valueOf(Color.WHITE)
-        btnCam.alpha = if (svc.floating.isShowing) 1f else 0.45f
         val cc = Captions.enabled
         btnCc.setTextColor(if (cc) Color.BLACK else Color.WHITE)
         (btnCc.background as? GradientDrawable)?.setColor(Color.parseColor(if (cc) "#FFD54F" else "#2A2D35"))

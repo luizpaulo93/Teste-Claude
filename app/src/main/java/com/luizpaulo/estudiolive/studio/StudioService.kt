@@ -50,7 +50,6 @@ class StudioService : Service() {
     /** Saiu do app: mostra a webcam e o botão de controle por cima dos outros apps. */
     fun showOverlays() {
         controls.show()
-        floating.show()
     }
 
     fun hideOverlays() {
