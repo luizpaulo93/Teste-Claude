@@ -35,6 +35,7 @@ abstract class Source(val key: String) {
     @Volatile var baseRotation = 0
     @Volatile var baseMirror = false
     @Volatile var ready = false
+    @Volatile var pack = 0
 
     abstract fun start()
     open fun update() {}
@@ -219,6 +220,8 @@ class RemoteCameraSource(private val host: String) : OesSource("remote:$host") {
     private var thread: Thread? = null
     private var decoder: MediaCodec? = null
     private var waitKey = true
+    private var frameW = 1280
+    private var frameH = 720
 
     override fun start() {
         initOes()
@@ -258,7 +261,10 @@ class RemoteCameraSource(private val host: String) : OesSource("remote:$host") {
                 val o = JSONObject(String(data))
                 width = o.optInt("w", 1280)
                 height = o.optInt("h", 720)
+                frameW = o.optInt("fw", width)
+                frameH = o.optInt("fh", height)
                 baseRotation = o.optInt("rot", 0)
+                pack = o.optInt("pack", 0)
             }
             Proto.CSD -> {
                 releaseDecoder()
@@ -266,7 +272,7 @@ class RemoteCameraSource(private val host: String) : OesSource("remote:$host") {
                 val sps = nals.firstOrNull { (it[0].toInt() and 0x1f) == 7 } ?: return
                 val pps = nals.firstOrNull { (it[0].toInt() and 0x1f) == 8 } ?: return
                 val sc = byteArrayOf(0, 0, 0, 1)
-                val f = MediaFormat.createVideoFormat("video/avc", width, height)
+                val f = MediaFormat.createVideoFormat("video/avc", frameW, frameH)
                 f.setByteBuffer("csd-0", ByteBuffer.wrap(sc + sps))
                 f.setByteBuffer("csd-1", ByteBuffer.wrap(sc + pps))
                 val d = MediaCodec.createDecoderByType("video/avc")

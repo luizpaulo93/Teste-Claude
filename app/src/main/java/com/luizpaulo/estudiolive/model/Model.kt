@@ -26,7 +26,13 @@ data class Layer(
     val fill: Boolean = true,
     val visible: Boolean = true,
     val opacity: Float = 1f,
+    val cropL: Float = 0f,
+    val cropT: Float = 0f,
+    val cropR: Float = 0f,
+    val cropB: Float = 0f,
 ) {
+    val hasCrop get() = cropL > 0f || cropT > 0f || cropR > 0f || cropB > 0f
+
     val sourceKey: String
         get() = when (type) {
             SourceType.SCREEN -> "screen"
@@ -45,6 +51,8 @@ data class Layer(
         .put("x", x.toDouble()).put("y", y.toDouble()).put("w", w.toDouble()).put("h", h.toDouble())
         .put("rotation", rotation).put("mirror", mirror).put("fill", fill).put("visible", visible)
         .put("opacity", opacity.toDouble())
+        .put("cropL", cropL.toDouble()).put("cropT", cropT.toDouble())
+        .put("cropR", cropR.toDouble()).put("cropB", cropB.toDouble())
 
     companion object {
         fun fromJson(o: JSONObject) = Layer(
@@ -65,6 +73,10 @@ data class Layer(
             fill = o.optBoolean("fill", true),
             visible = o.optBoolean("visible", true),
             opacity = o.optDouble("opacity", 1.0).toFloat(),
+            cropL = o.optDouble("cropL", 0.0).toFloat(),
+            cropT = o.optDouble("cropT", 0.0).toFloat(),
+            cropR = o.optDouble("cropR", 0.0).toFloat(),
+            cropB = o.optDouble("cropB", 0.0).toFloat(),
         )
     }
 }

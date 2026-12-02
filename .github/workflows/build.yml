@@ -23,6 +23,13 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
+      - name: Baixar RNNoise (redução de ruído por IA)
+        run: |
+          git clone --depth 1 --branch v0.1.1 https://github.com/xiph/rnnoise.git app/src/main/cpp/rnnoise \
+            || git clone --depth 1 --branch v0.1 https://github.com/xiph/rnnoise.git app/src/main/cpp/rnnoise
+          ls app/src/main/cpp/rnnoise/src app/src/main/cpp/rnnoise/include
+          grep -n "rnnoise_create" app/src/main/cpp/rnnoise/include/rnnoise.h
+
       - name: Compilar
         run: gradle assembleRelease --stacktrace --no-daemon
 

@@ -43,6 +43,8 @@ class Engine(private val ctx: Context) {
     @Volatile var program: List<Layer> = emptyList()
     @Volatile var selectedId: String? = null
     @Volatile var showSelection = true
+    /** Modo de corte: as alças cortam a imagem em vez de redimensionar. */
+    @Volatile var cropMode = false
     @Volatile var canvasW = 1280; private set
     @Volatile var canvasH = 720; private set
 
@@ -86,6 +88,7 @@ class Engine(private val ctx: Context) {
             gl.post(frame)
         }
         audio.start()
+        audio.denoise = Prefs.denoise(ctx)
         audio.setMic(Prefs.mic(ctx))
         audio.wantSystem = Prefs.sysAudio(ctx)
     }
@@ -263,9 +266,9 @@ class Engine(private val ctx: Context) {
                 if (selection) drawPlaceholder(l, vpW, vpH)
                 continue
             }
-            texMatrix(l, s)
+            layerMatrix(l, s)
             val o = l.opacity
-            renderer.draw(s.isOes, s.texId, l.x, l.y, l.w, l.h, outM, o, o, o, o)
+            renderer.draw(s.isOes, s.texId, l.x, l.y, l.w, l.h, tmpM, s.texMatrix, s.pack, o, o, o, o)
         }
         if (selection) {
             val sel = layers.firstOrNull { it.id == selectedId && it.visible }
@@ -277,6 +280,15 @@ class Engine(private val ctx: Context) {
                 renderer.solid(sel.x, sel.y + sel.h - ty, sel.w, ty, r, g, b, 1f)
                 renderer.solid(sel.x, sel.y, tx, sel.h, r, g, b, 1f)
                 renderer.solid(sel.x + sel.w - tx, sel.y, tx, sel.h, r, g, b, 1f)
+                // Alças: 4 cantos + 4 bordas (amarelas no modo corte)
+                val hw = 14f / vpW
+                val hh = 14f / vpH
+                val crop = cropMode
+                for ((hx, hy) in handlePoints(sel)) {
+                    renderer.solid(hx - hw / 2 - tx, hy - hh / 2 - ty, hw + 2 * tx, hh + 2 * ty, 0f, 0f, 0f, 0.6f)
+                    if (crop) renderer.solid(hx - hw / 2, hy - hh / 2, hw, hh, 1f, 0.84f, 0.2f, 1f)
+                    else renderer.solid(hx - hw / 2, hy - hh / 2, hw, hh, 1f, 1f, 1f, 1f)
+                }
             }
         }
         GLES20.glDisable(GLES20.GL_BLEND)
@@ -301,13 +313,20 @@ class Engine(private val ctx: Context) {
         renderer.draw(false, tex, l.x + (l.w - lw) / 2, l.y + (l.h - lh) / 2, lw, lh, flipM, 1f, 1f, 1f, 1f)
     }
 
-    /** Calcula giro, espelho e recorte (preencher) para a camada. */
-    private fun texMatrix(l: Layer, s: Source) {
+    /**
+     * Matriz da camada (aplicada às coordenadas da tela): preencher → cortar → espelhar → girar.
+     * O corte é medido na imagem como ela aparece (já girada/espelhada).
+     */
+    private fun layerMatrix(l: Layer, s: Source) {
         val rot = (((s.baseRotation + l.rotation) % 360) + 360) % 360
         val mirror = l.mirror xor s.baseMirror
         var cw = s.width.toFloat()
         var ch = s.height.toFloat()
         if (rot % 180 == 90) { val t = cw; cw = ch; ch = t }
+        val fx = (1f - l.cropL - l.cropR).coerceAtLeast(0.02f)
+        val fy = (1f - l.cropT - l.cropB).coerceAtLeast(0.02f)
+        cw *= fx
+        ch *= fy
         var sx = 1f
         var sy = 1f
         if (l.fill && cw > 0 && ch > 0 && l.w > 0 && l.h > 0) {
@@ -316,12 +335,28 @@ class Engine(private val ctx: Context) {
             if (ca > ra) sx = ra / ca else sy = ca / ra
         }
         Matrix.setIdentityM(tmpM, 0)
+        // girar
         Matrix.translateM(tmpM, 0, 0.5f, 0.5f, 0f)
         Matrix.rotateM(tmpM, 0, rot.toFloat(), 0f, 0f, 1f)
-        Matrix.scaleM(tmpM, 0, sx, sy, 1f)
         if (mirror) Matrix.scaleM(tmpM, 0, -1f, 1f, 1f)
         Matrix.translateM(tmpM, 0, -0.5f, -0.5f, 0f)
-        Matrix.multiplyMM(outM, 0, s.texMatrix, 0, tmpM, 0)
+        // cortar (v cresce para cima: o corte de baixo é o deslocamento)
+        Matrix.translateM(tmpM, 0, l.cropL, l.cropB, 0f)
+        Matrix.scaleM(tmpM, 0, fx, fy, 1f)
+        // preencher
+        Matrix.translateM(tmpM, 0, 0.5f, 0.5f, 0f)
+        Matrix.scaleM(tmpM, 0, sx, sy, 1f)
+        Matrix.translateM(tmpM, 0, -0.5f, -0.5f, 0f)
+    }
+
+    /** Proporção (largura/altura) da imagem da fonte, já considerando giro e corte da camada. */
+    fun contentAspect(l: Layer): Float? {
+        val s = sources[l.sourceKey] ?: return null
+        if (s.width <= 0 || s.height <= 0) return null
+        val rot = (((s.baseRotation + l.rotation) % 360) + 360) % 360
+        var a = s.width.toFloat() / s.height
+        if (rot % 180 == 90) a = 1f / a
+        return a * (1f - l.cropL - l.cropR) / (1f - l.cropT - l.cropB).coerceAtLeast(0.02f)
     }
 
     // ---------- Codificação e saídas ----------
@@ -447,6 +482,13 @@ class Engine(private val ctx: Context) {
 
     companion object {
         const val FPS = 30
+
+        /** Posições das 8 alças: TL, T, TR, R, BR, B, BL, L. */
+        fun handlePoints(l: Layer): List<Pair<Float, Float>> {
+            val x0 = l.x; val y0 = l.y; val x1 = l.x + l.w; val y1 = l.y + l.h
+            val cx = (x0 + x1) / 2; val cy = (y0 + y1) / 2
+            return listOf(x0 to y0, cx to y0, x1 to y0, x1 to cy, x1 to y1, cx to y1, x0 to y1, x0 to cy)
+        }
         private const val TAG = "Engine"
     }
 }

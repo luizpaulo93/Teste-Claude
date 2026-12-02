@@ -127,7 +127,9 @@ class Renderer {
         val id = GlUtil.program(VS, fs)
         val aPos = GLES20.glGetAttribLocation(id, "aPos")
         val uRect = GLES20.glGetUniformLocation(id, "uRect")
-        val uTexM = GLES20.glGetUniformLocation(id, "uTexM")
+        val uLayerM = GLES20.glGetUniformLocation(id, "uLayerM")
+        val uST = GLES20.glGetUniformLocation(id, "uST")
+        val uPack = GLES20.glGetUniformLocation(id, "uPack")
         val uTint = GLES20.glGetUniformLocation(id, "uTint")
         val uTex = GLES20.glGetUniformLocation(id, "uTex")
     }
@@ -140,14 +142,20 @@ class Renderer {
     private val white = GlUtil.texture(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) })
     private val ident = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
 
-    fun draw(isOes: Boolean, tex: Int, x: Float, y: Float, w: Float, h: Float, texM: FloatArray, r: Float, g: Float, b: Float, a: Float) {
+    fun draw(isOes: Boolean, tex: Int, x: Float, y: Float, w: Float, h: Float, texM: FloatArray, r: Float, g: Float, b: Float, a: Float) =
+        draw(isOes, tex, x, y, w, h, ident, texM, 0, r, g, b, a)
+
+    /** layerM: giro/corte/espelho da camada; stM: matriz da textura; pack: transparência empacotada (câmera sem fundo). */
+    fun draw(isOes: Boolean, tex: Int, x: Float, y: Float, w: Float, h: Float, layerM: FloatArray, stM: FloatArray, pack: Int, r: Float, g: Float, b: Float, a: Float) {
         val p = if (isOes) oes else tex2d
         GLES20.glUseProgram(p.id)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(if (isOes) GLES11Ext.GL_TEXTURE_EXTERNAL_OES else GLES20.GL_TEXTURE_2D, tex)
         GLES20.glUniform1i(p.uTex, 0)
         GLES20.glUniform4f(p.uRect, x, y, w, h)
-        GLES20.glUniformMatrix4fv(p.uTexM, 1, false, texM, 0)
+        GLES20.glUniformMatrix4fv(p.uLayerM, 1, false, layerM, 0)
+        GLES20.glUniformMatrix4fv(p.uST, 1, false, stM, 0)
+        GLES20.glUniform1f(p.uPack, pack.toFloat())
         GLES20.glUniform4f(p.uTint, r, g, b, a)
         GLES20.glEnableVertexAttribArray(p.aPos)
         GLES20.glVertexAttribPointer(p.aPos, 2, GLES20.GL_FLOAT, false, 8, quad)
@@ -162,26 +170,42 @@ class Renderer {
         const val VS = """
 attribute vec2 aPos;
 uniform vec4 uRect;
-uniform mat4 uTexM;
-varying vec2 vTex;
+varying vec2 vUv;
 void main() {
   gl_Position = vec4(2.0 * (uRect.x + aPos.x * uRect.z) - 1.0, 1.0 - 2.0 * (uRect.y + (1.0 - aPos.y) * uRect.w), 0.0, 1.0);
-  vTex = (uTexM * vec4(aPos, 0.0, 1.0)).xy;
+  vUv = aPos;
 }
 """
         const val FS_OES = """#extension GL_OES_EGL_image_external : require
 precision mediump float;
-varying vec2 vTex;
+varying vec2 vUv;
 uniform samplerExternalOES uTex;
+uniform mat4 uLayerM;
+uniform mat4 uST;
+uniform float uPack;
 uniform vec4 uTint;
-void main() { gl_FragColor = texture2D(uTex, vTex) * uTint; }
+void main() {
+  vec2 c = (uLayerM * vec4(vUv, 0.0, 1.0)).xy;
+  if (uPack < 0.5) { gl_FragColor = texture2D(uTex, (uST * vec4(c, 0.0, 1.0)).xy) * uTint; return; }
+  c = clamp(c, 0.003, 0.997);
+  vec2 cu; vec2 au;
+  if (uPack < 1.5) { cu = vec2(c.x, 0.5 + 0.5 * c.y); au = vec2(c.x, 0.5 * c.y); }
+  else { cu = vec2(0.5 * c.x, c.y); au = vec2(0.5 + 0.5 * c.x, c.y); }
+  vec3 col = texture2D(uTex, (uST * vec4(cu, 0.0, 1.0)).xy).rgb;
+  float a = texture2D(uTex, (uST * vec4(au, 0.0, 1.0)).xy).r;
+  a = clamp((a - 0.06) / 0.88, 0.0, 1.0);
+  gl_FragColor = vec4(col * a, a) * uTint;
+}
 """
         const val FS_2D = """
 precision mediump float;
-varying vec2 vTex;
+varying vec2 vUv;
 uniform sampler2D uTex;
+uniform mat4 uLayerM;
+uniform mat4 uST;
+uniform float uPack;
 uniform vec4 uTint;
-void main() { gl_FragColor = texture2D(uTex, vTex) * uTint; }
+void main() { gl_FragColor = texture2D(uTex, (uST * uLayerM * vec4(vUv, 0.0, 1.0)).xy) * uTint; }
 """
     }
 }

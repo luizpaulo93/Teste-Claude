@@ -209,7 +209,21 @@ class StudioActivity : AppCompatActivity() {
             btnLive.backgroundTintList = ColorStateList.valueOf(if (live) Color.parseColor("#3A3D45") else Color.parseColor("#FF4D4F"))
             btnRec.setIconResource(if (e?.recorder != null) R.drawable.ic_stop else R.drawable.ic_rec)
             if (StudioService.instance == null && engine != null) { finish(); return }
+            if (e != null) autoAspect(e)
             ui.postDelayed(this, 500)
+        }
+    }
+
+    private val lastAspect = HashMap<String, Float>()
+
+    /** Quando o celular muda entre vertical e horizontal, ajusta a camada automaticamente. */
+    private fun autoAspect(e: Engine) {
+        for (l in Studio.current().layers) {
+            if (l.type != SourceType.REMOTE_CAMERA || l.hasCrop) continue
+            val a = e.contentAspect(l) ?: continue
+            val prev = lastAspect.put(l.id, a)
+            if (prev == null || (prev > 1f) == (a > 1f)) continue
+            fitAspect(l)
         }
     }
 
@@ -270,8 +284,14 @@ class StudioActivity : AppCompatActivity() {
     private var dragId: String? = null
     private var lastX = 0f
     private var lastY = 0f
+    private var downX = 0f
+    private var downY = 0f
+    private var handle = -1
+    private var startLayer: Layer? = null
     private var scaling = false
     private var moved = false
+    private var cropMode = false
+        set(v) { field = v; engine?.cropMode = v }
 
     private fun setupTouch() {
         val scale = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -311,17 +331,33 @@ class StudioActivity : AppCompatActivity() {
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     scaling = false; moved = false
-                    val hit = Studio.hitTest(nx, ny)
-                    Studio.select(hit?.id)
-                    dragId = hit?.id
-                    lastX = nx; lastY = ny
+                    downX = nx; downY = ny; lastX = nx; lastY = ny
+                    val sel = Studio.selected()
+                    handle = if (sel != null && sel.visible) hitHandle(sel, nx, ny, v.width, v.height) else -1
+                    if (handle >= 0) {
+                        startLayer = sel
+                        dragId = sel!!.id
+                    } else {
+                        val hit = Studio.hitTest(nx, ny)
+                        if (hit?.id != Studio.selectedId) cropMode = false
+                        Studio.select(hit?.id)
+                        dragId = hit?.id
+                        startLayer = hit
+                    }
                 }
                 MotionEvent.ACTION_MOVE -> if (!scaling && e.pointerCount == 1) {
                     val id = dragId
-                    if (id != null) {
-                        val dx = nx - lastX
-                        val dy = ny - lastY
-                        Studio.updateLayer(id, save = false, notify = false) { snap(it.copy(x = it.x + dx, y = it.y + dy), dx, dy) }
+                    val s0 = startLayer
+                    if (id != null && s0 != null) {
+                        val dx = nx - downX
+                        val dy = ny - downY
+                        Studio.updateLayer(id, save = false, notify = false) {
+                            when {
+                                handle >= 0 && cropMode -> cropDrag(s0, handle, dx, dy)
+                                handle >= 0 -> resizeDrag(s0, handle, dx, dy)
+                                else -> snap(it.copy(x = s0.x + dx, y = s0.y + dy), nx - lastX, ny - lastY)
+                            }
+                        }
                         moved = true
                     }
                     lastX = nx; lastY = ny
@@ -332,6 +368,85 @@ class StudioActivity : AppCompatActivity() {
                 }
             }
             true
+        }
+    }
+
+    /** Qual alça (0..7) está sob o dedo, ou -1. */
+    private fun hitHandle(l: Layer, nx: Float, ny: Float, vw: Int, vh: Int): Int {
+        val tx = dp(26).toFloat() / vw
+        val ty = dp(26).toFloat() / vh
+        val pts = Engine.handlePoints(l)
+        var best = -1
+        var bestD = Float.MAX_VALUE
+        for (i in pts.indices) {
+            val ddx = (pts[i].first - nx) / tx
+            val ddy = (pts[i].second - ny) / ty
+            val d = ddx * ddx + ddy * ddy
+            if (d <= 1f && d < bestD) { best = i; bestD = d }
+        }
+        return best
+    }
+
+    /** Redimensiona pelas alças. Cantos mantêm a proporção; bordas esticam um lado. */
+    private fun resizeDrag(s: Layer, h: Int, dx: Float, dy: Float): Layer {
+        val min = 0.04f
+        val ratio = s.h / s.w
+        var x0 = s.x; var y0 = s.y; var x1 = s.x + s.w; var y1 = s.y + s.h
+        when (h) {
+            0 -> { val w = (s.w - dx).coerceAtLeast(min); x0 = x1 - w; y0 = y1 - w * ratio }
+            2 -> { val w = (s.w + dx).coerceAtLeast(min); x1 = x0 + w; y0 = y1 - w * ratio }
+            4 -> { val w = (s.w + dx).coerceAtLeast(min); x1 = x0 + w; y1 = y0 + w * ratio }
+            6 -> { val w = (s.w - dx).coerceAtLeast(min); x0 = x1 - w; y1 = y0 + w * ratio }
+            1 -> y0 = minOf(s.y + dy, y1 - min)
+            5 -> y1 = maxOf(s.y + s.h + dy, y0 + min)
+            7 -> x0 = minOf(s.x + dx, x1 - min)
+            3 -> x1 = maxOf(s.x + s.w + dx, x0 + min)
+        }
+        return s.copy(x = x0, y = y0, w = x1 - x0, h = y1 - y0)
+    }
+
+    /** Corta a imagem pelas alças: a camada encolhe sem deformar o conteúdo. */
+    private fun cropDrag(s: Layer, h: Int, dx: Float, dy: Float): Layer {
+        val fx = 1f - s.cropL - s.cropR
+        val fy = 1f - s.cropT - s.cropB
+        var l = s
+        if (h == 0 || h == 6 || h == 7) {
+            val d = dx.coerceIn(-s.cropL * s.w / fx, s.w - 0.04f)
+            l = l.copy(x = s.x + d, w = l.w - d, cropL = (s.cropL + d / s.w * fx).coerceAtLeast(0f))
+        }
+        if (h == 2 || h == 3 || h == 4) {
+            val d = (-dx).coerceIn(-s.cropR * s.w / fx, s.w - 0.04f)
+            l = l.copy(w = l.w - d, cropR = (s.cropR + d / s.w * fx).coerceAtLeast(0f))
+        }
+        if (h == 0 || h == 1 || h == 2) {
+            val d = dy.coerceIn(-s.cropT * s.h / fy, s.h - 0.04f)
+            l = l.copy(y = s.y + d, h = l.h - d, cropT = (s.cropT + d / s.h * fy).coerceAtLeast(0f))
+        }
+        if (h == 4 || h == 5 || h == 6) {
+            val d = (-dy).coerceIn(-s.cropB * s.h / fy, s.h - 0.04f)
+            l = l.copy(h = l.h - d, cropB = (s.cropB + d / s.h * fy).coerceAtLeast(0f))
+        }
+        return l
+    }
+
+    private fun resetCrop(l: Layer) {
+        val fx = 1f - l.cropL - l.cropR
+        val fy = 1f - l.cropT - l.cropB
+        val fullW = l.w / fx
+        val fullH = l.h / fy
+        Studio.updateLayer(l.id) {
+            it.copy(x = l.x - l.cropL * fullW, y = l.y - l.cropT * fullH, w = fullW, h = fullH, cropL = 0f, cropT = 0f, cropR = 0f, cropB = 0f)
+        }
+    }
+
+    /** Ajusta a camada à proporção original da imagem (mantém a largura). */
+    private fun fitAspect(l: Layer) {
+        val a = engine?.contentAspect(l) ?: run { toast("Aguardando imagem da fonte…"); return }
+        Studio.updateLayer(l.id) {
+            var w = it.w
+            var h = w * 16f / (9f * a)
+            if (h > 1f) { h = 1f; w = h * 9f * a / 16f }
+            it.copy(w = w, h = h)
         }
     }
 
@@ -485,7 +600,7 @@ class StudioActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(14), dp(4), dp(4), dp(4))
                 setBackgroundResource(if (sel) R.drawable.row_sel else R.drawable.row_bg)
-                setOnClickListener { Studio.select(if (sel) null else l.id) }
+                setOnClickListener { cropMode = false; Studio.select(if (sel) null else l.id) }
             }
             row.addView(TextView(this).apply {
                 text = label(l)
@@ -518,6 +633,13 @@ class StudioActivity : AppCompatActivity() {
                 setOnClickListener { f() }
             })
         }
+        act(if (cropMode) "Concluir corte" else "Cortar") {
+            cropMode = !cropMode
+            if (cropMode) toast("Arraste as alças amarelas para cortar")
+            fillSources()
+        }
+        if (l.hasCrop) act("Sem corte") { resetCrop(l) }
+        act("Proporção") { fitAspect(l) }
         act("Menor") { resize(l, 0.85f) }
         act("Maior") { resize(l, 1.15f) }
         act("Canto") { nextCorner(l) }
@@ -530,7 +652,22 @@ class StudioActivity : AppCompatActivity() {
         if (l.type == SourceType.TEXT) act("Editar") { textDialog(l) }
         if (l.type == SourceType.REMOTE_CAMERA) act("IP") { remoteDialog(l) }
         act("Remover") { Studio.removeLayer(l.id) }
-        return android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row) }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row) })
+        val op = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, 0, dp(4)) }
+        op.addView(TextView(this).apply { text = "Opacidade"; setTextColor(Color.parseColor("#9A9DA6")); textSize = 13f })
+        op.addView(SeekBar(this).apply {
+            max = 100; progress = (l.opacity * 100).toInt()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar, p: Int, u: Boolean) {
+                    if (u) Studio.updateLayer(l.id, save = false, notify = false) { it.copy(opacity = (p / 100f).coerceAtLeast(0.05f)) }
+                }
+                override fun onStartTrackingTouch(s: SeekBar) {}
+                override fun onStopTrackingTouch(s: SeekBar) { Studio.save() }
+            })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        box.addView(op)
+        return box
     }
 
     private fun resize(l: Layer, f: Float) {
@@ -786,6 +923,15 @@ class StudioActivity : AppCompatActivity() {
 
         body.addView(title("Microfone"))
         body.addView(spinner)
+        body.addView(MaterialSwitch(this).apply {
+            text = "Redução de ruído (IA)"
+            isChecked = e.audio.denoise
+            setOnCheckedChangeListener { _, on ->
+                e.audio.denoise = on
+                Prefs.setDenoise(this@StudioActivity, on)
+                e.audio.setMic(e.audio.micChoice)
+            }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         body.addView(micMeter, LinearLayout.LayoutParams(-1, dp(6)).apply { topMargin = dp(10) })
         body.addView(volume(e.audio.micGain) { e.audio.micGain = it })
         body.addView(sys, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })

@@ -8,6 +8,7 @@ import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.NoiseSuppressor
 import android.media.projection.MediaProjection
 import android.os.Build
 import androidx.annotation.RequiresApi
@@ -18,7 +19,7 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
-const val SAMPLE_RATE = 44100
+const val SAMPLE_RATE = 48000
 const val AAC_FRAMES = 1024
 
 /** Buffer circular de áudio estéreo (amostras de 16 bits intercaladas). */
@@ -68,7 +69,7 @@ abstract class AudioInput {
     abstract fun stop()
 }
 
-class RecordInput(private val factory: () -> AudioRecord) : AudioInput() {
+class RecordInput(private val factory: () -> AudioRecord, private val denoise: Boolean = false) : AudioInput() {
     @Volatile private var running = false
     private var t: Thread? = null
 
@@ -76,20 +77,36 @@ class RecordInput(private val factory: () -> AudioRecord) : AudioInput() {
         running = true
         t = thread(name = "audio-in") {
             var rec: AudioRecord? = null
+            var dn: Denoiser? = null
             try {
                 rec = factory()
                 val ch = rec.channelCount
+                if (denoise && ch == 1) {
+                    dn = Denoiser()
+                    if (!dn.active) AudioFactory.platformNoiseSuppressor(rec)
+                }
                 rec.startRecording()
-                val buf = ShortArray(2048)
-                val stereo = ShortArray(4096)
-                while (running) {
-                    val n = rec.read(buf, 0, buf.size)
-                    if (n < 0) break
-                    if (n == 0) continue
-                    if (ch == 1) {
-                        for (i in 0 until n) { stereo[2 * i] = buf[i]; stereo[2 * i + 1] = buf[i] }
-                        ring.write(stereo, n * 2)
-                    } else {
+                if (ch == 1) {
+                    // Blocos de 10 ms (480 amostras) — o tamanho que a IA de redução de ruído usa.
+                    val frame = ShortArray(Denoiser.FRAME)
+                    val stereo = ShortArray(Denoiser.FRAME * 2)
+                    var filled = 0
+                    while (running) {
+                        val n = rec.read(frame, filled, frame.size - filled)
+                        if (n < 0) break
+                        filled += n
+                        if (filled < frame.size) continue
+                        filled = 0
+                        dn?.process(frame)
+                        for (i in frame.indices) { stereo[2 * i] = frame[i]; stereo[2 * i + 1] = frame[i] }
+                        ring.write(stereo, stereo.size)
+                    }
+                } else {
+                    val buf = ShortArray(2048)
+                    while (running) {
+                        val n = rec.read(buf, 0, buf.size)
+                        if (n < 0) break
+                        if (n == 0) continue
                         ring.write(buf, n - n % 2)
                     }
                 }
@@ -97,6 +114,7 @@ class RecordInput(private val factory: () -> AudioRecord) : AudioInput() {
             } finally {
                 try { rec?.stop() } catch (_: Exception) {}
                 try { rec?.release() } catch (_: Exception) {}
+                dn?.release()
             }
         }
     }
@@ -130,6 +148,14 @@ class RemoteInput(private val host: String) : AudioInput() {
 }
 
 object AudioFactory {
+    /** Redução de ruído do próprio Android (usada se a IA não estiver disponível). */
+    fun platformNoiseSuppressor(rec: AudioRecord) {
+        try {
+            if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.enabled = true
+        } catch (_: Exception) {
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun mic(device: AudioDeviceInfo?): AudioRecord {
         val fmt = AudioFormat.Builder().setSampleRate(SAMPLE_RATE)
@@ -167,6 +193,7 @@ object AudioFactory {
 /** Mistura microfone + som do sistema e entrega ao codificador AAC. */
 class AudioMixer(private val ctx: Context) {
     @Volatile var micChoice = "none"; private set
+    @Volatile var denoise = true
     @Volatile private var mic: AudioInput? = null
     @Volatile private var system: AudioInput? = null
     @Volatile var micGain = 1f
@@ -191,7 +218,7 @@ class AudioMixer(private val ctx: Context) {
             choice.startsWith("remote:") -> RemoteInput(choice.removePrefix("remote:"))
             else -> {
                 val dev = Mics.device(ctx, choice)
-                RecordInput { AudioFactory.mic(dev) }
+                RecordInput({ AudioFactory.mic(dev) }, denoise)
             }
         }
         inp?.start()
@@ -202,7 +229,7 @@ class AudioMixer(private val ctx: Context) {
         system?.stop()
         system = null
         if (mp != null && Build.VERSION.SDK_INT >= 29) {
-            val inp = RecordInput { AudioFactory.playback(mp) }
+            val inp = RecordInput({ AudioFactory.playback(mp) })
             inp.start()
             system = inp
         }

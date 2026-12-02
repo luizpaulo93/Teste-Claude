@@ -1,14 +1,12 @@
 package com.luizpaulo.estudiolive.camera
 
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
-import android.graphics.Matrix
-import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.os.Build
 import android.os.Bundle
-import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
@@ -16,6 +14,7 @@ import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -24,12 +23,14 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.luizpaulo.estudiolive.R
 import com.luizpaulo.estudiolive.net.PhoneAnnouncer
 import com.luizpaulo.estudiolive.util.Mics
 import com.luizpaulo.estudiolive.util.Net
 import com.luizpaulo.estudiolive.util.Prefs
-import kotlin.math.max
 
 class CameraSenderActivity : AppCompatActivity() {
     private lateinit var texture: TextureView
@@ -39,12 +40,12 @@ class CameraSenderActivity : AppCompatActivity() {
     private lateinit var announcer: PhoneAnnouncer
     private var cameras: List<Pair<String, String>> = emptyList()
     private var camIndex = 0
-    private var previewSize = Size(1280, 720)
     private var connected = false
-    private var peer: String? = null
+    private var previewSurface: Surface? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyOrientation()
         setContentView(R.layout.activity_camera)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val c = WindowCompat.getInsetsController(window, window.decorView)
@@ -69,16 +70,31 @@ class CameraSenderActivity : AppCompatActivity() {
         }
         camIndex = cameras.indexOfFirst { it.second.startsWith("Traseira") }.coerceAtLeast(0)
 
-        sender = CameraSender(this) { ok, who -> runOnUiThread { connected = ok; peer = who; updatePill() } }
+        sender = CameraSender(this) { ok, _ -> runOnUiThread { connected = ok; updatePill() } }
+        applyEffects()
         sender.startServer()
-        sender.startMic(Prefs.camMic(this))
+        sender.startMic(Prefs.camMic(this), Prefs.camDenoise(this))
         announcer = PhoneAnnouncer(this, "Celular " + Build.MODEL)
         announcer.start()
 
         texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) = startCamera()
-            override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) = configureTransform()
-            override fun onSurfaceTextureDestroyed(s: SurfaceTexture) = true
+            override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) {
+                previewSurface = Surface(s)
+                sender.processor.setPreview(previewSurface, w, h)
+                startCamera()
+            }
+
+            override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) {
+                sender.processor.setPreview(previewSurface, w, h)
+            }
+
+            override fun onSurfaceTextureDestroyed(s: SurfaceTexture): Boolean {
+                sender.processor.setPreview(null, 0, 0)
+                previewSurface?.release()
+                previewSurface = null
+                return true
+            }
+
             override fun onSurfaceTextureUpdated(s: SurfaceTexture) {}
         }
 
@@ -89,6 +105,15 @@ class CameraSenderActivity : AppCompatActivity() {
         findViewById<View>(R.id.btnDim).setOnClickListener { setDim(true) }
         dim.setOnClickListener { setDim(false) }
         updatePill()
+    }
+
+    private fun applyOrientation() {
+        requestedOrientation = if (Prefs.camVertical(this)) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+
+    private fun applyEffects() {
+        sender.setEffects(Prefs.camBg(this), Prefs.camBeauty(this), Prefs.camBright(this), Prefs.camMirror(this))
     }
 
     private fun setDim(on: Boolean) {
@@ -111,55 +136,49 @@ class CameraSenderActivity : AppCompatActivity() {
     }
 
     private fun startCamera() {
-        val st = texture.surfaceTexture ?: return
-        if (cameras.isEmpty()) return
-        val q = Prefs.camQuality(this)
-        val target = if (q >= 1080) Size(1920, 1080) else Size(1280, 720)
-        previewSize = try {
-            sender.startCamera(cameras[camIndex].first, target, st, displayRotation())
+        if (cameras.isEmpty() || previewSurface == null) return
+        try {
+            sender.startCamera(cameras[camIndex].first, Prefs.camQuality(this), Prefs.camVertical(this), displayRotation())
         } catch (e: Exception) {
             Toast.makeText(this, "Erro na câmera: ${e.message}", Toast.LENGTH_LONG).show()
-            return
         }
-        configureTransform()
-    }
-
-    /** Ajusta a prévia para a rotação da tela (mesma técnica do exemplo Camera2 do Google). */
-    private fun configureTransform() {
-        val vw = texture.width.toFloat()
-        val vh = texture.height.toFloat()
-        if (vw == 0f || vh == 0f) return
-        val rotation = displayRotation()
-        val m = Matrix()
-        val view = RectF(0f, 0f, vw, vh)
-        val buf = RectF(0f, 0f, previewSize.height.toFloat(), previewSize.width.toFloat())
-        val cx = view.centerX()
-        val cy = view.centerY()
-        if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
-            buf.offset(cx - buf.centerX(), cy - buf.centerY())
-            m.setRectToRect(view, buf, Matrix.ScaleToFit.FILL)
-            val s = max(vh / previewSize.height, vw / previewSize.width)
-            m.postScale(s, s, cx, cy)
-            m.postRotate(90f * (rotation - 2), cx, cy)
-        } else if (rotation == Surface.ROTATION_180) {
-            m.postRotate(180f, cx, cy)
-        }
-        texture.setTransform(m)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        sender.updateRotation(displayRotation())
-        texture.post { configureTransform() }
+        texture.post { sender.updateRotation(displayRotation()) }
     }
 
     private fun showSettings() {
         val dp = resources.displayMetrics.density
+        fun px(v: Int) = (v * dp).toInt()
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((22 * dp).toInt(), (12 * dp).toInt(), (22 * dp).toInt(), (28 * dp).toInt())
+            setPadding(px(22), px(8), px(22), px(28))
         }
-        fun title(t: String) = TextView(this).apply { text = t; textSize = 14f; setTextColor(0xFF9A9DA6.toInt()); setPadding(0, (12 * dp).toInt(), 0, 0) }
+        fun title(t: String) = TextView(this).apply {
+            text = t; textSize = 13f; setTextColor(0xFF9A9DA6.toInt()); setPadding(0, px(14), 0, px(4))
+        }
+        fun toggle(labels: List<String>, sel: Int, onSel: (Int) -> Unit): View {
+            val g = MaterialButtonToggleGroup(this).apply { isSingleSelection = true; isSelectionRequired = true }
+            val ids = labels.map { l ->
+                val b = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)
+                b.id = View.generateViewId(); b.text = l; b.isAllCaps = false
+                g.addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                b.id
+            }
+            g.check(ids[sel.coerceIn(0, ids.size - 1)])
+            g.addOnButtonCheckedListener { _, id, checked -> if (checked) onSel(ids.indexOf(id)) }
+            return g
+        }
+        fun slider(value: Float, onChange: (Float) -> Unit) = SeekBar(this).apply {
+            max = 100; progress = (value * 100).toInt()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) { if (fromUser) onChange(p / 100f) }
+                override fun onStartTrackingTouch(s: SeekBar) {}
+                override fun onStopTrackingTouch(s: SeekBar) {}
+            })
+        }
         fun spinner(items: List<String>, sel: Int, onSel: (Int) -> Unit) = Spinner(this).apply {
             adapter = ArrayAdapter(this@CameraSenderActivity, android.R.layout.simple_spinner_dropdown_item, items)
             setSelection(sel.coerceAtLeast(0), false)
@@ -172,20 +191,56 @@ class CameraSenderActivity : AppCompatActivity() {
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
         }
+
+        body.addView(title("Orientação"))
+        body.addView(toggle(listOf("Horizontal", "Vertical"), if (Prefs.camVertical(this)) 1 else 0) {
+            Prefs.setCamVertical(this, it == 1)
+            applyOrientation()
+            texture.postDelayed({ startCamera() }, 400)
+        })
+
+        body.addView(title("Fundo"))
+        body.addView(toggle(listOf("Normal", "Desfocar", "Remover"), Prefs.camBg(this)) {
+            Prefs.setCamBg(this, it); applyEffects()
+        })
+
+        body.addView(title("Suavizar pele"))
+        body.addView(slider(Prefs.camBeauty(this)) { Prefs.setCamBeauty(this, it); applyEffects() })
+        body.addView(title("Iluminar rosto"))
+        body.addView(slider(Prefs.camBright(this)) { Prefs.setCamBright(this, it); applyEffects() })
+
+        body.addView(MaterialSwitch(this).apply {
+            text = "Espelhar imagem"
+            isChecked = Prefs.camMirror(this@CameraSenderActivity)
+            setOnCheckedChangeListener { _, on -> Prefs.setCamMirror(this@CameraSenderActivity, on); applyEffects() }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(10) })
+
         body.addView(title("Câmera"))
         body.addView(spinner(cameras.map { it.second }, camIndex) { camIndex = it; startCamera() })
         val qualities = listOf(720, 1080)
         body.addView(title("Qualidade"))
-        body.addView(spinner(listOf("720p", "1080p"), qualities.indexOf(Prefs.camQuality(this))) {
+        body.addView(toggle(listOf("720p", "1080p"), qualities.indexOf(Prefs.camQuality(this)).coerceAtLeast(0)) {
             Prefs.setCamQuality(this, qualities[it]); startCamera()
         })
+
         val mics = Mics.list(this) + ("none" to "Sem microfone")
         body.addView(title("Microfone"))
         body.addView(spinner(mics.map { it.second }, mics.indexOfFirst { it.first == Prefs.camMic(this) }) {
-            Prefs.setCamMic(this, mics[it].first); sender.startMic(mics[it].first)
+            Prefs.setCamMic(this, mics[it].first)
+            sender.startMic(mics[it].first, Prefs.camDenoise(this))
         })
+        body.addView(MaterialSwitch(this).apply {
+            text = "Redução de ruído (IA)"
+            isChecked = Prefs.camDenoise(this@CameraSenderActivity)
+            setOnCheckedChangeListener { _, on ->
+                Prefs.setCamDenoise(this@CameraSenderActivity, on)
+                sender.startMic(Prefs.camMic(this@CameraSenderActivity), on)
+            }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(10) })
+
         val sheet = BottomSheetDialog(this)
-        sheet.setContentView(body)
+        sheet.setContentView(android.widget.ScrollView(this).apply { addView(body) })
+        sheet.window?.setDimAmount(0f)
         sheet.show()
     }
 

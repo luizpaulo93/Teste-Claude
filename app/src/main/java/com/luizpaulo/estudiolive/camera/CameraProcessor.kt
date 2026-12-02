@@ -1,0 +1,505 @@
+package com.luizpaulo.estudiolive.camera
+
+import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.Matrix
+import android.os.Handler
+import android.os.HandlerThread
+import android.view.Surface
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.segmentation.Segmentation
+import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.luizpaulo.estudiolive.engine.EglCore
+import com.luizpaulo.estudiolive.engine.GlUtil
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/**
+ * Processa a câmera do celular na GPU:
+ *  - gira/corta para horizontal ou vertical
+ *  - suaviza a pele e ilumina
+ *  - recorta a pessoa com IA (ML Kit) para desfocar ou remover o fundo
+ *  - ao remover o fundo, envia a transparência junto (metade da imagem = cor, outra metade = máscara)
+ */
+class CameraProcessor {
+    companion object {
+        const val BG_NONE = 0
+        const val BG_BLUR = 1
+        const val BG_REMOVE = 2
+        const val PACK_NONE = 0
+        const val PACK_BOTTOM = 1 // cor em cima, máscara embaixo
+        const val PACK_RIGHT = 2  // cor à esquerda, máscara à direita
+
+        private const val VS = """
+attribute vec2 aPos;
+varying vec2 vUv;
+void main() { vUv = aPos; gl_Position = vec4(aPos * 2.0 - 1.0, 0.0, 1.0); }
+"""
+        private const val FS_CAM = """#extension GL_OES_EGL_image_external : require
+precision mediump float;
+varying vec2 vUv;
+uniform samplerExternalOES uTex;
+uniform mat4 uM;
+void main() { gl_FragColor = texture2D(uTex, (uM * vec4(vUv, 0.0, 1.0)).xy); }
+"""
+        private const val FS_COPY = """
+precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uTex;
+uniform float uFlipY;
+void main() { gl_FragColor = texture2D(uTex, vec2(vUv.x, mix(vUv.y, 1.0 - vUv.y, uFlipY))); }
+"""
+        private const val FS_BLUR = """
+precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uDir;
+void main() {
+  vec4 c = texture2D(uTex, vUv) * 0.227027;
+  c += texture2D(uTex, vUv + uDir * 1.384615) * 0.316216;
+  c += texture2D(uTex, vUv - uDir * 1.384615) * 0.316216;
+  c += texture2D(uTex, vUv + uDir * 3.230769) * 0.070270;
+  c += texture2D(uTex, vUv - uDir * 3.230769) * 0.070270;
+  gl_FragColor = c;
+}
+"""
+        // Suavização de pele: média ponderada por semelhança de cor (filtro "bilateral"),
+        // aplicada só nos tons de pele, preservando contornos (olhos, boca, cabelo).
+        private const val FS_BEAUTY = """
+precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uOff[16];
+uniform float uLevel;
+uniform float uBright;
+void main() {
+  vec3 c = texture2D(uTex, vUv).rgb;
+  vec3 sum = c;
+  float wsum = 1.0;
+  for (int i = 0; i < 16; i++) {
+    vec3 s = texture2D(uTex, vUv + uOff[i]).rgb;
+    vec3 d = s - c;
+    float w = max(0.0, 1.0 - dot(d, d) * 28.0);
+    sum += s * w;
+    wsum += w;
+  }
+  vec3 sm = sum / wsum;
+  float cb = -0.1687 * c.r - 0.3313 * c.g + 0.5 * c.b + 0.5;
+  float cr = 0.5 * c.r - 0.4187 * c.g - 0.0813 * c.b + 0.5;
+  float skin = (1.0 - smoothstep(0.06, 0.12, abs(cb - 0.40))) * (1.0 - smoothstep(0.06, 0.12, abs(cr - 0.60)));
+  vec3 r = mix(c, sm, clamp(uLevel * (0.35 + 0.65 * skin), 0.0, 1.0));
+  r = r + uBright * 0.22 * (1.0 - r) * (0.6 + 0.4 * skin);
+  gl_FragColor = vec4(r, 1.0);
+}
+"""
+        // uMode: 0 = imagem; 1 = fundo desfocado; 2 = fundo cor sólida; 3 = só a máscara (transparência)
+        private const val FS_COMP = """
+precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uFg;
+uniform sampler2D uBg;
+uniform sampler2D uMask;
+uniform float uMode;
+uniform float uHasMask;
+uniform vec3 uSolid;
+void main() {
+  vec4 fg = texture2D(uFg, vUv);
+  float m = 1.0;
+  if (uHasMask > 0.5) {
+    m = texture2D(uMask, vec2(vUv.x, 1.0 - vUv.y)).r;
+    m = smoothstep(0.30, 0.80, m);
+  }
+  if (uMode < 0.5) gl_FragColor = fg;
+  else if (uMode < 1.5) gl_FragColor = vec4(mix(texture2D(uBg, vUv).rgb, fg.rgb, m), 1.0);
+  else if (uMode < 2.5) gl_FragColor = vec4(mix(uSolid, fg.rgb, m), 1.0);
+  else gl_FragColor = vec4(m, m, m, 1.0);
+}
+"""
+    }
+
+    private class Fbo(val w: Int, val h: Int) {
+        val tex: Int
+        val fb: Int
+
+        init {
+            val t = IntArray(1)
+            GLES20.glGenTextures(1, t, 0)
+            tex = t[0]
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+            val f = IntArray(1)
+            GLES20.glGenFramebuffers(1, f, 0)
+            fb = f[0]
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fb)
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, tex, 0)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        }
+
+        fun bind() {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fb)
+            GLES20.glViewport(0, 0, w, h)
+        }
+
+        fun release() {
+            GLES20.glDeleteFramebuffers(1, intArrayOf(fb), 0)
+            GLES20.glDeleteTextures(1, intArrayOf(tex), 0)
+        }
+    }
+
+    private val thread = HandlerThread("cam-proc").apply { start() }
+    private val gl = Handler(thread.looper)
+    private lateinit var egl: EglCore
+    private var pbuf: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var camTex = 0
+    private lateinit var camST: SurfaceTexture
+    lateinit var cameraSurface: Surface
+        private set
+
+    private var pCam = 0
+    private var pCopy = 0
+    private var pBlur = 0
+    private var pBeauty = 0
+    private var pComp = 0
+    private val quad: FloatBuffer = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+        put(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)); position(0)
+    }
+
+    // Ajustes (podem mudar a qualquer momento)
+    @Volatile var bgMode = BG_NONE
+    @Volatile var beauty = 0f
+    @Volatile var bright = 0f
+    @Volatile var mirror = false
+
+    private var outW = 1280
+    private var outH = 720
+    private val stM = FloatArray(16)
+    private val camM = FloatArray(16)
+    private val fullM = FloatArray(16)
+    private var base: Fbo? = null
+    private var smooth: Fbo? = null
+    private var blurA: Fbo? = null
+    private var blurB: Fbo? = null
+    private var seg: Fbo? = null
+    private var maskTex = 0
+    private var hasMask = false
+    private val offsets = FloatArray(32)
+
+    private var enc: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var encPack = PACK_NONE
+    private var prev: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var prevSurface: Surface? = null
+    private var prevW = 0
+    private var prevH = 0
+
+    private val segmenter = Segmentation.getClient(
+        SelfieSegmenterOptions.Builder()
+            .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
+            .enableRawSizeMask()
+            .build()
+    )
+    private val segExec = Executors.newSingleThreadExecutor()
+    @Volatile private var segBusy = false
+    private var segBuf: ByteBuffer? = null
+    private var segBmp: Bitmap? = null
+    private var frameCount = 0L
+    @Volatile private var released = false
+
+    init {
+        runSync {
+            egl = EglCore()
+            pbuf = egl.pbuffer()
+            egl.makeCurrent(pbuf)
+            pCam = GlUtil.program(VS, FS_CAM)
+            pCopy = GlUtil.program(VS, FS_COPY)
+            pBlur = GlUtil.program(VS, FS_BLUR)
+            pBeauty = GlUtil.program(VS, FS_BEAUTY)
+            pComp = GlUtil.program(VS, FS_COMP)
+            camTex = GlUtil.oesTexture()
+            camST = SurfaceTexture(camTex)
+            camST.setOnFrameAvailableListener({ drawFrame() }, gl)
+            cameraSurface = Surface(camST)
+            val t = IntArray(1)
+            GLES20.glGenTextures(1, t, 0)
+            maskTex = t[0]
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            allocate()
+        }
+    }
+
+    private fun runSync(block: () -> Unit) {
+        val latch = CountDownLatch(1)
+        gl.post {
+            try { block() } catch (e: Exception) { android.util.Log.e("CameraProcessor", "gl", e) }
+            latch.countDown()
+        }
+        latch.await(3, TimeUnit.SECONDS)
+    }
+
+    private fun allocate() {
+        listOf(base, smooth, blurA, blurB, seg).forEach { it?.release() }
+        base = Fbo(outW, outH)
+        smooth = Fbo(outW, outH)
+        blurA = Fbo(maxOf(16, outW / 4), maxOf(16, outH / 4))
+        blurB = Fbo(maxOf(16, outW / 4), maxOf(16, outH / 4))
+        val (sw, sh) = if (outW >= outH) 256 to 144 else 144 to 256
+        seg = Fbo(sw, sh)
+        segBuf = ByteBuffer.allocateDirect(sw * sh * 4).order(ByteOrder.nativeOrder())
+        segBmp = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
+        hasMask = false
+        // Amostras da suavização: dois anéis (raio ~3 e ~6 px em 720p).
+        val scale = minOf(outW, outH) / 720f
+        for (i in 0 until 16) {
+            val ang = (i % 8) * (Math.PI / 4) + if (i >= 8) Math.PI / 8 else 0.0
+            val r = (if (i < 8) 3f else 6.5f) * scale
+            offsets[2 * i] = (Math.cos(ang).toFloat() * r) / outW
+            offsets[2 * i + 1] = (Math.sin(ang).toFloat() * r) / outH
+        }
+    }
+
+    /**
+     * Configura a câmera: tamanho capturado, orientação do sensor, rotação da tela e tamanho de saída.
+     * A imagem da câmera chega "em pé" na orientação natural do aparelho; giramos conforme a tela.
+     */
+    fun configure(capW: Int, capH: Int, sensor: Int, displayRotation: Int, ow: Int, oh: Int) {
+        runSync {
+            camST.setDefaultBufferSize(capW, capH)
+            var cw = if (sensor % 180 == 90) capH.toFloat() else capW.toFloat()
+            var ch = if (sensor % 180 == 90) capW.toFloat() else capH.toFloat()
+            val rot = (360 - displayRotation * 90) % 360
+            if (rot % 180 == 90) { val t = cw; cw = ch; ch = t }
+            if (ow != outW || oh != outH) { outW = ow; outH = oh; allocate() }
+            val ra = outW.toFloat() / outH
+            val ca = cw / ch
+            var sx = 1f
+            var sy = 1f
+            if (ca > ra) sx = ra / ca else sy = ca / ra
+            Matrix.setIdentityM(camM, 0)
+            Matrix.translateM(camM, 0, 0.5f, 0.5f, 0f)
+            Matrix.rotateM(camM, 0, rot.toFloat(), 0f, 0f, 1f)
+            Matrix.scaleM(camM, 0, sx, sy, 1f)
+            Matrix.translateM(camM, 0, -0.5f, -0.5f, 0f)
+        }
+    }
+
+    fun setEncoder(surface: Surface?, pack: Int) {
+        runSync {
+            if (enc != EGL14.EGL_NO_SURFACE) { egl.makeCurrent(pbuf); egl.destroy(enc); enc = EGL14.EGL_NO_SURFACE }
+            encPack = pack
+            if (surface != null) enc = egl.window(surface)
+        }
+    }
+
+    fun setPreview(surface: Surface?, w: Int, h: Int) {
+        runSync {
+            if (surface !== prevSurface) {
+                if (prev != EGL14.EGL_NO_SURFACE) { egl.makeCurrent(pbuf); egl.destroy(prev); prev = EGL14.EGL_NO_SURFACE }
+                prevSurface = surface
+                if (surface != null && surface.isValid) prev = egl.window(surface)
+            }
+            prevW = w; prevH = h
+        }
+    }
+
+    // ---------- Desenho ----------
+
+    private fun drawQuad(prog: Int) {
+        val a = GLES20.glGetAttribLocation(prog, "aPos")
+        GLES20.glEnableVertexAttribArray(a)
+        GLES20.glVertexAttribPointer(a, 2, GLES20.GL_FLOAT, false, 8, quad)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(a)
+    }
+
+    private fun tex(unit: Int, target: Int, id: Int, prog: Int, name: String) {
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + unit)
+        GLES20.glBindTexture(target, id)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, name), unit)
+    }
+
+    private fun copy(src: Int, dst: Fbo, flipY: Boolean) {
+        dst.bind()
+        GLES20.glUseProgram(pCopy)
+        tex(0, GLES20.GL_TEXTURE_2D, src, pCopy, "uTex")
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(pCopy, "uFlipY"), if (flipY) 1f else 0f)
+        drawQuad(pCopy)
+    }
+
+    private fun blur(src: Fbo, dst: Fbo, dx: Float, dy: Float) {
+        dst.bind()
+        GLES20.glUseProgram(pBlur)
+        tex(0, GLES20.GL_TEXTURE_2D, src.tex, pBlur, "uTex")
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(pBlur, "uDir"), dx / src.w, dy / src.h)
+        drawQuad(pBlur)
+    }
+
+    private fun composite(fg: Int, mode: Int) {
+        GLES20.glUseProgram(pComp)
+        tex(0, GLES20.GL_TEXTURE_2D, fg, pComp, "uFg")
+        tex(1, GLES20.GL_TEXTURE_2D, blurA?.tex ?: fg, pComp, "uBg")
+        tex(2, GLES20.GL_TEXTURE_2D, maskTex, pComp, "uMask")
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(pComp, "uMode"), mode.toFloat())
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(pComp, "uHasMask"), if (hasMask) 1f else 0f)
+        GLES20.glUniform3f(GLES20.glGetUniformLocation(pComp, "uSolid"), 0.12f, 0.13f, 0.16f)
+        drawQuad(pComp)
+    }
+
+    private fun drawFrame() {
+        if (released) return
+        try {
+            egl.makeCurrent(pbuf)
+            camST.updateTexImage()
+            camST.getTransformMatrix(stM)
+            val b = base ?: return
+            frameCount++
+
+            // 1) câmera -> imagem em pé, na orientação e proporção de saída
+            b.bind()
+            GLES20.glUseProgram(pCam)
+            Matrix.multiplyMM(fullM, 0, stM, 0, camM, 0)
+            if (mirror) {
+                val m = FloatArray(16)
+                Matrix.setIdentityM(m, 0)
+                Matrix.translateM(m, 0, 0.5f, 0f, 0f); Matrix.scaleM(m, 0, -1f, 1f, 1f); Matrix.translateM(m, 0, -0.5f, 0f, 0f)
+                val t = FloatArray(16)
+                Matrix.multiplyMM(t, 0, fullM, 0, m, 0)
+                System.arraycopy(t, 0, fullM, 0, 16)
+            }
+            GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(pCam, "uM"), 1, false, fullM, 0)
+            tex(0, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, camTex, pCam, "uTex")
+            drawQuad(pCam)
+
+            // 2) suavizar pele / iluminar
+            var fg = b
+            if (beauty > 0.01f || bright > 0.01f) {
+                val s = smooth!!
+                s.bind()
+                GLES20.glUseProgram(pBeauty)
+                tex(0, GLES20.GL_TEXTURE_2D, b.tex, pBeauty, "uTex")
+                GLES20.glUniform2fv(GLES20.glGetUniformLocation(pBeauty, "uOff"), 16, offsets, 0)
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(pBeauty, "uLevel"), beauty)
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(pBeauty, "uBright"), bright)
+                drawQuad(pBeauty)
+                fg = s
+            }
+
+            // 3) recorte da pessoa (IA) e fundo desfocado
+            val mode = bgMode
+            if (mode != BG_NONE) {
+                requestSegmentation(fg)
+                if (mode == BG_BLUR) {
+                    val a = blurA!!
+                    val bb = blurB!!
+                    copy(fg.tex, a, false)
+                    blur(a, bb, 1f, 0f); blur(bb, a, 0f, 1f)
+                    blur(a, bb, 2.5f, 0f); blur(bb, a, 0f, 2.5f)
+                    blur(a, bb, 4f, 0f); blur(bb, a, 0f, 4f)
+                }
+            }
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+
+            // 4) saída para o codificador (vídeo enviado ao estúdio)
+            if (enc != EGL14.EGL_NO_SURFACE) {
+                egl.makeCurrent(enc)
+                when (encPack) {
+                    PACK_BOTTOM -> {
+                        GLES20.glViewport(0, outH, outW, outH); composite(fg.tex, 0)
+                        GLES20.glViewport(0, 0, outW, outH); composite(fg.tex, 3)
+                    }
+                    PACK_RIGHT -> {
+                        GLES20.glViewport(0, 0, outW, outH); composite(fg.tex, 0)
+                        GLES20.glViewport(outW, 0, outW, outH); composite(fg.tex, 3)
+                    }
+                    else -> {
+                        GLES20.glViewport(0, 0, outW, outH)
+                        composite(fg.tex, if (mode == BG_BLUR) 1 else 0)
+                    }
+                }
+                egl.setTime(enc, System.nanoTime())
+                egl.swap(enc)
+            }
+
+            // 5) prévia na tela do celular
+            if (prev != EGL14.EGL_NO_SURFACE && prevW > 0 && prevH > 0) {
+                egl.makeCurrent(prev)
+                GLES20.glViewport(0, 0, prevW, prevH)
+                GLES20.glClearColor(0f, 0f, 0f, 1f)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                var vw = prevW
+                var vh = prevW * outH / outW
+                if (vh > prevH) { vh = prevH; vw = prevH * outW / outH }
+                GLES20.glViewport((prevW - vw) / 2, (prevH - vh) / 2, vw, vh)
+                composite(fg.tex, mode)
+                egl.swap(prev)
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("CameraProcessor", "frame", e)
+        }
+    }
+
+    private fun requestSegmentation(fg: Fbo) {
+        if (segBusy || frameCount % 2L != 0L) return
+        val s = seg ?: return
+        val buf = segBuf ?: return
+        val bmp = segBmp ?: return
+        copy(fg.tex, s, true)
+        buf.rewind()
+        GLES20.glReadPixels(0, 0, s.w, s.h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+        buf.rewind()
+        bmp.copyPixelsFromBuffer(buf)
+        segBusy = true
+        segmenter.process(InputImage.fromBitmap(bmp, 0))
+            .addOnSuccessListener(segExec) { mask ->
+                val mb = mask.buffer
+                mb.rewind()
+                val n = mask.width * mask.height
+                val bytes = ByteBuffer.allocateDirect(n)
+                val fb = mb.order(ByteOrder.nativeOrder()).asFloatBuffer()
+                for (i in 0 until n) bytes.put((fb.get(i).coerceIn(0f, 1f) * 255f).toInt().toByte())
+                bytes.rewind()
+                val w = mask.width
+                val h = mask.height
+                gl.post {
+                    if (!released) {
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
+                        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+                        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, bytes)
+                        hasMask = true
+                    }
+                    segBusy = false
+                }
+            }
+            .addOnFailureListener(segExec) { segBusy = false }
+    }
+
+    fun release() {
+        released = true
+        runSync {
+            listOf(base, smooth, blurA, blurB, seg).forEach { it?.release() }
+            if (enc != EGL14.EGL_NO_SURFACE) egl.destroy(enc)
+            if (prev != EGL14.EGL_NO_SURFACE) egl.destroy(prev)
+            try { cameraSurface.release() } catch (_: Exception) {}
+            try { camST.release() } catch (_: Exception) {}
+            egl.destroy(pbuf)
+            egl.release()
+        }
+        try { segmenter.close() } catch (_: Exception) {}
+        segExec.shutdown()
+        thread.quitSafely()
+    }
+}

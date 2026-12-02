@@ -12,8 +12,8 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Range
 import android.util.Size
-import android.view.Surface
 import com.luizpaulo.estudiolive.engine.AudioFactory
+import com.luizpaulo.estudiolive.engine.Denoiser
 import com.luizpaulo.estudiolive.engine.Flv
 import com.luizpaulo.estudiolive.engine.VideoEncoder
 import com.luizpaulo.estudiolive.engine.chooseSize
@@ -24,25 +24,28 @@ import org.json.JSONObject
 import java.net.ServerSocket
 import kotlin.concurrent.thread
 
-/** Captura a câmera e o microfone do celular e envia ao estúdio pela rede. */
+/** Captura câmera e microfone do celular, aplica os efeitos e envia ao estúdio pela rede. */
 class CameraSender(private val ctx: Context, private val onStatus: (connected: Boolean, peer: String?) -> Unit) {
     private val camThread = HandlerThread("cam").apply { start() }
     private val camHandler = Handler(camThread.looper)
     private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var encoder: VideoEncoder? = null
-    private var previewSurface: Surface? = null
+    val processor = CameraProcessor()
     @Volatile private var csd: ByteArray? = null
     @Volatile private var client: ClientConn? = null
     private var server: ServerSocket? = null
     @Volatile private var running = true
     @Volatile private var audioRunning = false
     private var audioThread: Thread? = null
-
-    private var sensor = 90
-    private var front = false
-    private var size = Size(1280, 720)
     @Volatile private var info = "{}"
+
+    private var quality = 720
+    private var vertical = false
+    private var displayRotation = 0
+    private var capSize = Size(1280, 720)
+    private var sensor = 90
+    private var cameraId: String? = null
 
     fun startServer() {
         thread(name = "server") {
@@ -70,44 +73,43 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
         }
     }
 
+    /** Tamanho de saída conforme orientação e qualidade (sem fundo usa 720p, pois envia a transparência junto). */
+    private fun outputSize(): Size {
+        val q = if (processor.bgMode == CameraProcessor.BG_REMOVE) 720 else quality
+        val long = if (q >= 1080) 1920 else 1280
+        val short = if (q >= 1080) 1080 else 720
+        return if (vertical) Size(short, long) else Size(long, short)
+    }
+
     @SuppressLint("MissingPermission")
-    fun startCamera(cameraId: String, target: Size, texture: SurfaceTexture, displayRotation: Int): Size {
+    fun startCamera(id: String, quality: Int, vertical: Boolean, displayRotation: Int) {
         stopCamera()
+        this.quality = quality
+        this.vertical = vertical
+        this.displayRotation = displayRotation
+        cameraId = id
         val cm = ctx.getSystemService(CameraManager::class.java)
-        val ch = cm.getCameraCharacteristics(cameraId)
+        val ch = cm.getCameraCharacteristics(id)
         val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
-        size = chooseSize(map.getOutputSizes(SurfaceTexture::class.java), target)
+        capSize = chooseSize(map.getOutputSizes(SurfaceTexture::class.java), if (quality >= 1080) Size(1920, 1080) else Size(1280, 720))
         sensor = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-        front = ch.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
-        updateRotation(displayRotation)
-
-        texture.setDefaultBufferSize(size.width, size.height)
-        val ps = Surface(texture)
-        previewSurface = ps
-        val kbps = if (size.width >= 1920) 9000 else 5000
-        val enc = VideoEncoder(size.width, size.height, kbps * 1000, 30, 1,
-            onFormat = { f ->
-                val c = Flv.csd(f)
-                csd = c
-                client?.send(Proto.CSD, 0, c)
-            },
-            onSample = { s -> client?.send(if (s.key) Proto.VIDEO_KEY else Proto.VIDEO, s.ptsUs, s.data) })
-        encoder = enc
+        reconfigure()
         val fps = bestFps(ch)
+        val target = processor.cameraSurface
 
-        cm.openCamera(cameraId, object : CameraDevice.StateCallback() {
+        cm.openCamera(id, object : CameraDevice.StateCallback() {
             override fun onOpened(cam: CameraDevice) {
                 camera = cam
                 try {
                     @Suppress("DEPRECATION")
-                    cam.createCaptureSession(listOf(ps, enc.inputSurface), object : CameraCaptureSession.StateCallback() {
+                    cam.createCaptureSession(listOf(target), object : CameraCaptureSession.StateCallback() {
                         override fun onConfigured(s: CameraCaptureSession) {
                             session = s
                             try {
                                 val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-                                req.addTarget(ps)
-                                req.addTarget(enc.inputSurface)
+                                req.addTarget(target)
                                 if (fps != null) req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
+                                req.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
                                 s.setRepeatingRequest(req.build(), null, camHandler)
                             } catch (_: Exception) {
                             }
@@ -122,7 +124,55 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
             override fun onDisconnected(cam: CameraDevice) { cam.close() }
             override fun onError(cam: CameraDevice, error: Int) { cam.close() }
         }, camHandler)
-        return size
+    }
+
+    /** Recria o codificador quando muda orientação, qualidade ou o modo "sem fundo". */
+    private fun reconfigure() {
+        val out = outputSize()
+        processor.configure(capSize.width, capSize.height, sensor, displayRotation, out.width, out.height)
+        val packed = processor.bgMode == CameraProcessor.BG_REMOVE
+        val pack = when {
+            !packed -> CameraProcessor.PACK_NONE
+            vertical -> CameraProcessor.PACK_RIGHT
+            else -> CameraProcessor.PACK_BOTTOM
+        }
+        val fw = if (pack == CameraProcessor.PACK_RIGHT) out.width * 2 else out.width
+        val fh = if (pack == CameraProcessor.PACK_BOTTOM) out.height * 2 else out.height
+        processor.setEncoder(null, CameraProcessor.PACK_NONE)
+        encoder?.release()
+        csd = null
+        info = JSONObject().put("w", out.width).put("h", out.height).put("fw", fw).put("fh", fh)
+            .put("rot", 0).put("pack", pack).toString()
+        client?.send(Proto.INFO, 0, info.toByteArray())
+        val kbps = when {
+            packed -> 7000
+            out.width >= 1920 || out.height >= 1920 -> 9000
+            else -> 5000
+        }
+        val enc = VideoEncoder(fw, fh, kbps * 1000, 30, 1,
+            onFormat = { f ->
+                val c = Flv.csd(f)
+                csd = c
+                client?.send(Proto.CSD, 0, c)
+            },
+            onSample = { s -> client?.send(if (s.key) Proto.VIDEO_KEY else Proto.VIDEO, s.ptsUs, s.data) })
+        encoder = enc
+        processor.setEncoder(enc.inputSurface, pack)
+    }
+
+    fun setEffects(bg: Int, beauty: Float, bright: Float, mirror: Boolean) {
+        val packChanged = (bg == CameraProcessor.BG_REMOVE) != (processor.bgMode == CameraProcessor.BG_REMOVE)
+        processor.bgMode = bg
+        processor.beauty = beauty
+        processor.bright = bright
+        processor.mirror = mirror
+        if (packChanged && cameraId != null) reconfigure()
+    }
+
+    fun updateRotation(rotation: Int) {
+        if (rotation == displayRotation || cameraId == null) return
+        displayRotation = rotation
+        reconfigure()
     }
 
     private fun bestFps(ch: CameraCharacteristics): Range<Int>? {
@@ -130,42 +180,37 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
         return ranges.filter { it.upper == 30 }.maxByOrNull { it.lower }
     }
 
-    fun updateRotation(displayRotation: Int) {
-        val deg = displayRotation * 90
-        val rot = if (front) (sensor + deg) % 360 else (sensor - deg + 360) % 360
-        info = JSONObject().put("w", size.width).put("h", size.height).put("rot", rot).put("front", front).toString()
-        client?.send(Proto.INFO, 0, info.toByteArray())
-    }
-
     fun stopCamera() {
         try { session?.close() } catch (_: Exception) {}
         try { camera?.close() } catch (_: Exception) {}
         session = null
         camera = null
-        encoder?.release()
-        encoder = null
-        previewSurface?.release()
-        previewSurface = null
     }
 
     @SuppressLint("MissingPermission")
-    fun startMic(choice: String) {
+    fun startMic(choice: String, denoise: Boolean) {
         stopMic()
         if (choice == "none") return
         audioRunning = true
         audioThread = thread(name = "phone-mic") {
             var rec: android.media.AudioRecord? = null
+            val dn = if (denoise) Denoiser() else null
             try {
                 rec = AudioFactory.mic(Mics.device(ctx, choice))
+                if (denoise && dn?.active != true) AudioFactory.platformNoiseSuppressor(rec)
                 rec.startRecording()
-                val buf = ShortArray(1024)
+                val frame = ShortArray(Denoiser.FRAME)
+                var filled = 0
                 while (audioRunning) {
-                    val n = rec.read(buf, 0, buf.size)
+                    val n = rec.read(frame, filled, frame.size - filled)
                     if (n < 0) break
-                    if (n == 0) continue
-                    val bytes = ByteArray(n * 2)
-                    for (i in 0 until n) {
-                        val v = buf[i].toInt()
+                    filled += n
+                    if (filled < frame.size) continue
+                    filled = 0
+                    dn?.process(frame)
+                    val bytes = ByteArray(frame.size * 2)
+                    for (i in frame.indices) {
+                        val v = frame[i].toInt()
                         bytes[2 * i] = v.toByte()
                         bytes[2 * i + 1] = (v shr 8).toByte()
                     }
@@ -175,6 +220,7 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
             } finally {
                 try { rec?.stop() } catch (_: Exception) {}
                 try { rec?.release() } catch (_: Exception) {}
+                dn?.release()
             }
         }
     }
@@ -189,8 +235,11 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
         running = false
         stopMic()
         stopCamera()
+        processor.setEncoder(null, CameraProcessor.PACK_NONE)
+        encoder?.release()
         client?.close()
         try { server?.close() } catch (_: Exception) {}
+        processor.release()
         camThread.quitSafely()
     }
 }
