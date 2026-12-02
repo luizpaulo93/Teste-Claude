@@ -275,7 +275,29 @@ void main() {
     private var mat: Fbo? = null
     private var matBuf: ByteBuffer? = null
     private var matSrc: FloatBuffer? = null
-    private val useMatting get() = matting?.available == true
+    @Volatile private var mattingLoading = false
+    private var mattingFirstRun = true
+    private val appCtx = ctx.applicationContext
+    /** Recorte profissional (RVM) ligado nas configurações. */
+    @Volatile var proMatting = true
+    private val useMatting get() = proMatting && matting?.available == true
+
+    /** Carrega o RVM só quando o fundo é desfocado/removido (e se não travou antes). */
+    private fun ensureMatting() {
+        if (!proMatting || matting != null || mattingLoading) return
+        if (!Matting.allowed(appCtx)) { proMatting = false; return }
+        mattingLoading = true
+        segExec.execute {
+            try {
+                Matting.mark(appCtx, "loading")
+                matting = Matting(appCtx)
+            } catch (_: Throwable) {
+            } finally {
+                Matting.mark(appCtx, null)
+                mattingLoading = false
+            }
+        }
+    }
     @Volatile private var segBusy = false
     private var segBuf: ByteBuffer? = null
     private var segBmp: Bitmap? = null
@@ -283,8 +305,6 @@ void main() {
     @Volatile private var released = false
 
     init {
-        val app = ctx.applicationContext
-        segExec.execute { matting = Matting(app) }
         runSync {
             egl = EglCore()
             pbuf = egl.pbuffer()
@@ -598,22 +618,29 @@ void main() {
         val w = m.w
         val h = m.h
         segExec.execute {
+          try {
             val n = w * h
             for (i in 0 until n) {
                 src.put(i, (buf.get(i * 4).toInt() and 0xff) / 255f)
                 src.put(n + i, (buf.get(i * 4 + 1).toInt() and 0xff) / 255f)
                 src.put(2 * n + i, (buf.get(i * 4 + 2).toInt() and 0xff) / 255f)
             }
-            val alpha = matting?.run(src, w, h, 0.5f)
+            if (mattingFirstRun) Matting.mark(appCtx, "running")
+            val alpha = try { matting?.run(src, w, h, 0.5f) } catch (_: Throwable) { null }
+            if (mattingFirstRun) { Matting.mark(appCtx, null); mattingFirstRun = false }
             if (alpha == null) { segBusy = false; return@execute }
             val bytes = ByteBuffer.allocateDirect(n)
             for (i in 0 until n) bytes.put(i, (alpha[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte())
             uploadMask(bytes, w, h)
+          } catch (_: Throwable) {
+            segBusy = false
+          }
         }
     }
 
     private fun requestSegmentation(fg: Fbo) {
         if (segBusy) return
+        ensureMatting()
         if (useMatting) { requestMatting(fg); return }
         val s = seg ?: return
         val buf = segBuf ?: return

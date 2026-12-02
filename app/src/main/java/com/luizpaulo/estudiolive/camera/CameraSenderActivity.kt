@@ -105,6 +105,9 @@ class CameraSenderActivity : AppCompatActivity() {
         findViewById<View>(R.id.btnDim).setOnClickListener { setDim(true) }
         dim.setOnClickListener { setDim(false) }
         updatePill()
+        if (Matting.consumeJustDisabled(this)) {
+            Toast.makeText(this, "O recorte profissional travou neste celular e foi desligado. Usando o recorte rápido.", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun applyOrientation() {
@@ -114,7 +117,7 @@ class CameraSenderActivity : AppCompatActivity() {
 
     private fun applyEffects() {
         sender.setEffects(Prefs.camBg(this), Prefs.camBeauty(this), Prefs.camBright(this), Prefs.camMirror(this),
-            Prefs.camEdge(this), Prefs.camBlur(this))
+            Prefs.camEdge(this), Prefs.camBlur(this), Prefs.camPro(this) && !Matting.isDisabled(this))
     }
 
     private fun setDim(on: Boolean) {
@@ -205,6 +208,13 @@ class CameraSenderActivity : AppCompatActivity() {
             Prefs.setCamBg(this, it); applyEffects()
         })
 
+        body.addView(title("Recorte"))
+        body.addView(toggle(listOf("Profissional", "Rápido"), if (Prefs.camPro(this) && !Matting.isDisabled(this)) 0 else 1) {
+            val pro = it == 0
+            Prefs.setCamPro(this, pro)
+            if (pro) Matting.enable(this)
+            applyEffects()
+        })
         body.addView(title("Suavidade da borda do recorte"))
         body.addView(slider(Prefs.camEdge(this)) { Prefs.setCamEdge(this, it); applyEffects() })
         body.addView(title("Intensidade do desfoque"))

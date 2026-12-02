@@ -14,7 +14,7 @@ import java.nio.FloatBuffer
  * (estados recorrentes), o que deixa a borda estável, sem piscar.
  */
 class Matting(ctx: Context) {
-    private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
+    private var env: OrtEnvironment? = null
     private var session: OrtSession? = null
     private var states: Array<OnnxTensor>? = null
     private var lastW = 0
@@ -22,12 +22,13 @@ class Matting(ctx: Context) {
 
     init {
         try {
+            val e = OrtEnvironment.getEnvironment()
+            env = e
             val bytes = ctx.assets.open(MODEL).use { it.readBytes() }
             val opts = OrtSession.SessionOptions()
             opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             opts.setIntraOpNumThreads(4)
-            try { opts.addXnnpack(mapOf("intra_op_num_threads" to "4")) } catch (_: Throwable) {}
-            session = env.createSession(bytes, opts)
+            session = e.createSession(bytes, opts)
             Log.i(TAG, "RVM carregado")
         } catch (e: Throwable) {
             Log.w(TAG, "RVM indisponível: ${e.message}")
@@ -37,7 +38,7 @@ class Matting(ctx: Context) {
 
     val available get() = session != null
 
-    private fun zero(): OnnxTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArrayOf(0f)), longArrayOf(1, 1, 1, 1))
+    private fun zero(): OnnxTensor = OnnxTensor.createTensor(env!!, FloatBuffer.wrap(floatArrayOf(0f)), longArrayOf(1, 1, 1, 1))
 
     fun reset() {
         states?.forEach { try { it.close() } catch (_: Exception) {} }
@@ -50,6 +51,7 @@ class Matting(ctx: Context) {
      */
     fun run(src: FloatBuffer, w: Int, h: Int, ratio: Float): FloatArray? {
         val s = session ?: return null
+        val env = env ?: return null
         try {
             if (w != lastW || h != lastH || states == null) {
                 reset()
@@ -94,5 +96,38 @@ class Matting(ctx: Context) {
     companion object {
         const val MODEL = "rvm.onnx"
         private const val TAG = "Matting"
+
+        // Trava de segurança: marca antes de etapas arriscadas; se o app fechar no meio,
+        // na próxima vez o recorte profissional fica desativado e usamos o rápido.
+        private fun prefs(c: Context) = c.getSharedPreferences("matting", Context.MODE_PRIVATE)
+
+        fun allowed(c: Context): Boolean {
+            val p = prefs(c)
+            if (p.getBoolean("disabled", false)) return false
+            if (p.getString("state", null) != null) {
+                p.edit().putBoolean("disabled", true).putBoolean("justDisabled", true).remove("state").commit()
+                return false
+            }
+            return true
+        }
+
+        fun mark(c: Context, state: String?) {
+            val e = prefs(c).edit()
+            if (state == null) e.remove("state") else e.putString("state", state)
+            e.commit()
+        }
+
+        /** O usuário escolheu "Profissional" de novo: tenta outra vez. */
+        fun enable(c: Context) = prefs(c).edit().putBoolean("disabled", false).remove("state").commit()
+
+        fun isDisabled(c: Context) = prefs(c).getBoolean("disabled", false)
+
+        /** Retorna true uma única vez logo após a desativação automática. */
+        fun consumeJustDisabled(c: Context): Boolean {
+            val p = prefs(c)
+            val v = p.getBoolean("justDisabled", false)
+            if (v) p.edit().remove("justDisabled").apply()
+            return v
+        }
     }
 }

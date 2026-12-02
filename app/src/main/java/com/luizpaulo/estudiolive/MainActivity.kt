@@ -34,6 +34,26 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         findViewById<View>(R.id.cardStudio).setOnClickListener { go(StudioActivity::class.java) }
         findViewById<View>(R.id.cardCamera).setOnClickListener { go(CameraSenderActivity::class.java) }
+        showLastCrash()
+    }
+
+    /** Se o app fechou sozinho na última vez, mostra o erro para poder enviar. */
+    private fun showLastCrash() {
+        val f = java.io.File(filesDir, App.CRASH_FILE)
+        if (!f.exists()) return
+        val text = try { f.readText() } catch (e: Exception) { "" }
+        f.delete()
+        if (text.isBlank()) return
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle("O app fechou sozinho da última vez")
+            .setMessage("Toque em Copiar e cole na conversa para corrigirmos.\n\n" + text.take(1500))
+            .setPositiveButton("Copiar") { _, _ ->
+                val cm = getSystemService(android.content.ClipboardManager::class.java)
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("erro", text))
+                Toast.makeText(this, "Erro copiado", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Fechar", null)
+            .show()
     }
 
     private fun has(p: String) = ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED

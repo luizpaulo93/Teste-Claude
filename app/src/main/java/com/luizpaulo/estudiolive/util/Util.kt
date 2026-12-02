@@ -52,6 +52,8 @@ object Prefs {
     fun setCamEdge(c: Context, v: Float) = p(c).edit().putFloat("camedge", v).apply()
     fun camBlur(c: Context) = p(c).getFloat("camblur", 0.6f)
     fun setCamBlur(c: Context, v: Float) = p(c).edit().putFloat("camblur", v).apply()
+    fun camPro(c: Context) = p(c).getBoolean("campro", true)
+    fun setCamPro(c: Context, v: Boolean) = p(c).edit().putBoolean("campro", v).apply()
     fun camMirror(c: Context) = p(c).getBoolean("cammirror", false)
     fun setCamMirror(c: Context, v: Boolean) = p(c).edit().putBoolean("cammirror", v).apply()
     fun camDenoise(c: Context) = p(c).getBoolean("camdn", true)
