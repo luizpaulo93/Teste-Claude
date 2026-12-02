@@ -6,7 +6,10 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
-enum class SourceType { SCREEN, REMOTE_CAMERA, LOCAL_CAMERA, IMAGE, TEXT, COLOR }
+enum class SourceType { SCREEN, REMOTE_CAMERA, LOCAL_CAMERA, IMAGE, TEXT, COLOR, VIDEO, TIMER, LOWER_THIRD, CAPTIONS }
+
+/** Camadas cujo conteúdo muda sozinho (relógio, legenda, nome animado). */
+val SourceType.isDynamicText get() = this == SourceType.TIMER || this == SourceType.LOWER_THIRD || this == SourceType.CAPTIONS
 
 data class Layer(
     val id: String = newId(),
@@ -32,6 +35,33 @@ data class Layer(
     val cropB: Float = 0f,
     /** Cantos arredondados: fração do menor lado (0 = reto, 0.5 = círculo/pílula). */
     val corner: Float = 0f,
+    // ---- estilo de texto ----
+    val font: String = "",
+    val accent: Int = 0xFFFF4D4F.toInt(),
+    val outline: Boolean = false,
+    val glow: Boolean = false,
+    /** Segunda linha (ex.: cargo no "nome na tela"). */
+    val sub: String = "",
+    // ---- elementos temporários ----
+    /** Aparece só quando disparado, fica [duration] s e some. */
+    val temp: Boolean = false,
+    val duration: Float = 6f,
+    /** Animação: fade, left, right, up, zoom. */
+    val anim: String = "left",
+    /** Atalho que dispara o elemento (vários elementos podem ter o mesmo atalho). */
+    val group: String = "",
+    // ---- desfoque (0 = foco, 1 = bem desfocado) ----
+    val blur: Float = 0f,
+    // ---- vídeo ----
+    val loop: Boolean = true,
+    val restart: Boolean = true,
+    /** Ao terminar (sem repetir): "" = fica no último quadro; "next" = vai para a próxima cena. */
+    val onEnd: String = "",
+    val volume: Float = 1f,
+    // ---- cronômetro ----
+    /** down = contagem regressiva, up = cronômetro, clock = hora atual. */
+    val timerMode: String = "down",
+    val timerSecs: Int = 5 * 3600 + 30 * 60,
 ) {
     val hasCrop get() = cropL > 0f || cropT > 0f || cropR > 0f || cropB > 0f
 
@@ -41,8 +71,10 @@ data class Layer(
             SourceType.REMOTE_CAMERA -> "remote:$param"
             SourceType.LOCAL_CAMERA -> "cam:$param"
             SourceType.IMAGE -> "image:$param"
-            SourceType.TEXT -> "text:${text.hashCode()}:$textSize:$color:$bgColor"
+            SourceType.TEXT -> "text:${text.hashCode()}:$textSize:$color:$bgColor:$font:$outline:$glow"
             SourceType.COLOR -> "color:$color"
+            SourceType.VIDEO -> "video:$param"
+            SourceType.TIMER, SourceType.LOWER_THIRD, SourceType.CAPTIONS -> "dyn:$id"
         }
 
     fun contains(px: Float, py: Float) = px >= x && px <= x + w && py >= y && py <= y + h
@@ -56,6 +88,11 @@ data class Layer(
         .put("cropL", cropL.toDouble()).put("cropT", cropT.toDouble())
         .put("cropR", cropR.toDouble()).put("cropB", cropB.toDouble())
         .put("corner", corner.toDouble())
+        .put("font", font).put("accent", accent).put("outline", outline).put("glow", glow).put("sub", sub)
+        .put("temp", temp).put("duration", duration.toDouble()).put("anim", anim).put("group", group)
+        .put("blur", blur.toDouble())
+        .put("loop", loop).put("restart", restart).put("onEnd", onEnd).put("volume", volume.toDouble())
+        .put("timerMode", timerMode).put("timerSecs", timerSecs)
 
     companion object {
         fun fromJson(o: JSONObject) = Layer(
@@ -81,6 +118,22 @@ data class Layer(
             cropR = o.optDouble("cropR", 0.0).toFloat(),
             cropB = o.optDouble("cropB", 0.0).toFloat(),
             corner = o.optDouble("corner", if (o.optString("type").contains("CAMERA")) 0.08 else 0.0).toFloat(),
+            font = o.optString("font", ""),
+            accent = o.optInt("accent", 0xFFFF4D4F.toInt()),
+            outline = o.optBoolean("outline", false),
+            glow = o.optBoolean("glow", false),
+            sub = o.optString("sub", ""),
+            temp = o.optBoolean("temp", false),
+            duration = o.optDouble("duration", 6.0).toFloat(),
+            anim = o.optString("anim", "left"),
+            group = o.optString("group", ""),
+            blur = o.optDouble("blur", 0.0).toFloat(),
+            loop = o.optBoolean("loop", true),
+            restart = o.optBoolean("restart", true),
+            onEnd = o.optString("onEnd", ""),
+            volume = o.optDouble("volume", 1.0).toFloat(),
+            timerMode = o.optString("timerMode", "down"),
+            timerSecs = o.optInt("timerSecs", 5 * 3600 + 30 * 60),
         )
     }
 }

@@ -1,0 +1,141 @@
+package com.luizpaulo.estudiolive.engine
+
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.HandlerThread
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.TeeAudioProcessor
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.CopyOnWriteArrayList
+
+/** Som dos vídeos: cada vídeo tocando entra na mixagem (gravação e live). */
+object MediaAudio {
+    class Track : AudioInput() {
+        @Volatile var gain = 1f
+        override fun start() {}
+        override fun stop() {}
+    }
+
+    val tracks = CopyOnWriteArrayList<Track>()
+    @Volatile var masterGain = 1f
+}
+
+/**
+ * Vídeo como fonte (fundo, abertura, encerramento). Decodificado pelo ExoPlayer direto
+ * na GPU. O som é copiado para a mixagem (o alto-falante fica mudo para não duplicar).
+ */
+@OptIn(UnstableApi::class)
+class VideoSource(private val ctx: Context, private val uri: String) : OesSource("video:$uri") {
+    private val thread = HandlerThread("video").apply { start() }
+    private val h = Handler(thread.looper)
+    private var player: ExoPlayer? = null
+    private var active = false
+    val track = MediaAudio.Track()
+    @Volatile var onEnded: (() -> Unit)? = null
+
+    private val tee = TeeAudioProcessor(object : TeeAudioProcessor.AudioBufferSink {
+        private var sr = 48000
+        private var ch = 2
+        private var enc = C.ENCODING_PCM_16BIT
+        private var phase = 0.0
+        private var lastL = 0
+        private var lastR = 0
+
+        override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
+            sr = sampleRateHz; ch = channelCount; enc = encoding; phase = 0.0
+        }
+
+        override fun handleBuffer(buffer: ByteBuffer) {
+            if (enc != C.ENCODING_PCM_16BIT || ch <= 0) return
+            val sb = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            val frames = sb.remaining() / ch
+            if (frames <= 0) return
+            // Reamostra para 48 kHz estéreo (interpolação linear)
+            val step = sr / SAMPLE_RATE.toDouble()
+            val outFrames = ((frames - phase) / step).toInt().coerceAtLeast(0)
+            val out = ShortArray(outFrames * 2)
+            var p = phase
+            for (i in 0 until outFrames) {
+                val i0 = p.toInt()
+                val f = p - i0
+                val i1 = (i0 + 1).coerceAtMost(frames - 1)
+                val l0 = if (i0 < 0) lastL else sb.get(i0 * ch).toInt()
+                val l1 = sb.get(i1 * ch).toInt()
+                val r0 = if (i0 < 0) lastR else sb.get(i0 * ch + (if (ch > 1) 1 else 0)).toInt()
+                val r1 = sb.get(i1 * ch + (if (ch > 1) 1 else 0)).toInt()
+                out[2 * i] = (l0 + (l1 - l0) * f).toInt().toShort()
+                out[2 * i + 1] = (r0 + (r1 - r0) * f).toInt().toShort()
+                p += step
+            }
+            phase = p - frames
+            lastL = sb.get((frames - 1) * ch).toInt()
+            lastR = sb.get((frames - 1) * ch + (if (ch > 1) 1 else 0)).toInt()
+            track.ring.write(out, out.size)
+        }
+    })
+
+    override fun start() {
+        initOes()
+        MediaAudio.tracks.add(track)
+        h.post {
+            try {
+                val rf = object : DefaultRenderersFactory(ctx) {
+                    override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
+                        DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(tee)).build()
+                }
+                val p = ExoPlayer.Builder(ctx, rf).setLooper(thread.looper).build()
+                p.setVideoSurface(surface)
+                p.volume = 0f
+                p.repeatMode = Player.REPEAT_MODE_ONE
+                p.setMediaItem(MediaItem.fromUri(Uri.parse(uri)))
+                p.addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(state: Int) {
+                        if (state == Player.STATE_ENDED) onEnded?.invoke()
+                    }
+
+                    override fun onVideoSizeChanged(vs: VideoSize) {
+                        if (vs.width > 0 && vs.height > 0) { width = vs.width; height = vs.height }
+                    }
+                })
+                p.prepare()
+                player = p
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /** Toca quando a cena com o vídeo está no ar; pausa quando sai. */
+    fun setActive(on: Boolean, loop: Boolean, restart: Boolean, volume: Float) {
+        track.gain = volume
+        h.post {
+            val p = player ?: return@post
+            p.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+            if (on && !active) {
+                if (restart || p.playbackState == Player.STATE_ENDED) p.seekTo(0)
+                p.play()
+            } else if (!on && active) {
+                p.pause()
+            }
+            active = on
+        }
+    }
+
+    override fun release() {
+        MediaAudio.tracks.remove(track)
+        h.post { try { player?.release() } catch (_: Exception) {}; player = null }
+        thread.quitSafely()
+        try { thread.join(1000) } catch (_: Exception) {}
+        releaseOes()
+    }
+}

@@ -6,3 +6,4 @@ local.properties
 app/src/main/cpp/rnnoise/
 .cxx/
 app/src/main/assets/rvm.onnx
+app/src/main/assets/fonts/

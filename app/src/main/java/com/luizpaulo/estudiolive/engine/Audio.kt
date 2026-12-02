@@ -217,6 +217,8 @@ class AudioMixer(private val ctx: Context) {
     @Volatile var micLevel = 0f
     @Volatile var sysLevel = 0f
     @Volatile var encoder: AudioEncoder? = null
+    /** Recebe o áudio do microfone (48 kHz estéreo) — usado pelas legendas automáticas. */
+    @Volatile var micTap: ((ShortArray, Int) -> Unit)? = null
     @Volatile private var running = true
     /** O usuário quer o som do tablet (aplicado quando a captura de tela estiver ativa). */
     @Volatile var wantSystem = false
@@ -270,8 +272,9 @@ class AudioMixer(private val ctx: Context) {
             java.util.Arrays.fill(acc, 0)
             val m = mic
             if (m is RecordInput && k % 20L == 0L) m.ring.setDelay(RemoteStatus.maxDelayMs())
-            micLevel = mixIn(m, micGain, tmp, acc)
+            micLevel = mixIn(m, micGain, tmp, acc, micTap)
             sysLevel = mixIn(system, sysGain, tmp, acc)
+            for (t in MediaAudio.tracks) mixIn(t, t.gain * MediaAudio.masterGain, tmp, acc)
             for (i in 0 until n) out[i] = acc[i].coerceIn(-32768, 32767).toShort()
             val enc = encoder
             if (enc != null) {
@@ -281,9 +284,10 @@ class AudioMixer(private val ctx: Context) {
         }
     }
 
-    private fun mixIn(inp: AudioInput?, gain: Float, tmp: ShortArray, acc: IntArray): Float {
+    private fun mixIn(inp: AudioInput?, gain: Float, tmp: ShortArray, acc: IntArray, tap: ((ShortArray, Int) -> Unit)? = null): Float {
         if (inp == null) return 0f
         val got = inp.ring.read(tmp, tmp.size)
+        if (tap != null && got > 0) try { tap(tmp, got) } catch (_: Exception) {}
         var peak = 0
         for (i in 0 until got) {
             val v = (tmp[i] * gain).toInt()

@@ -37,6 +37,23 @@ jobs:
             https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx
           ls -la app/src/main/assets
 
+      - name: Baixar fontes (Google Fonts, licença OFL)
+        run: |
+          mkdir -p app/src/main/assets/fonts
+          cd app/src/main/assets/fonts
+          G=https://raw.githubusercontent.com/google/fonts/main/ofl
+          get() { curl -L --fail --retry 3 -s -o "$2" "$G/$1" && echo "ok $2" || echo "FALHOU $2"; }
+          get bebasneue/BebasNeue-Regular.ttf BebasNeue-Regular.ttf
+          get anton/Anton-Regular.ttf Anton-Regular.ttf
+          get "orbitron/Orbitron%5Bwght%5D.ttf" Orbitron.ttf
+          get sharetechmono/ShareTechMono-Regular.ttf ShareTechMono-Regular.ttf
+          get poppins/Poppins-Bold.ttf Poppins-Bold.ttf
+          get poppins/Poppins-ExtraBold.ttf Poppins-ExtraBold.ttf
+          get poppins/Poppins-SemiBold.ttf Poppins-SemiBold.ttf
+          get righteous/Righteous-Regular.ttf Righteous-Regular.ttf
+          get pressstart2p/PressStart2P-Regular.ttf PressStart2P-Regular.ttf
+          ls -la
+
       - name: Compilar
         run: gradle assembleRelease --stacktrace --no-daemon
 

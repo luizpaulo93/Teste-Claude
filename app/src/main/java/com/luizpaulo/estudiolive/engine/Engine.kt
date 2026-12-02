@@ -19,6 +19,7 @@ import android.view.Display
 import android.view.Surface
 import com.luizpaulo.estudiolive.model.Layer
 import com.luizpaulo.estudiolive.model.SourceType
+import com.luizpaulo.estudiolive.model.isDynamicText
 import com.luizpaulo.estudiolive.util.ImageLoader
 import com.luizpaulo.estudiolive.util.Prefs
 import com.luizpaulo.estudiolive.util.TextRenderer
@@ -125,9 +126,167 @@ class Engine(private val ctx: Context) {
         SourceType.REMOTE_CAMERA -> RemoteCameraSource(l.param)
         SourceType.LOCAL_CAMERA -> LocalCameraSource(ctx, l.param)
         SourceType.IMAGE -> BitmapSource(l.sourceKey) { ImageLoader.load(ctx, Uri.parse(l.param)) }
-        SourceType.TEXT -> BitmapSource(l.sourceKey) { TextRenderer.render(l.text, l.textSize, l.color, l.bgColor) }
+        SourceType.TEXT -> BitmapSource(l.sourceKey) {
+            TextRenderer.render(l.text, l.textSize, l.color, l.bgColor, ctx, l.font, l.outline, l.glow, l.accent)
+        }
         SourceType.COLOR -> BitmapSource(l.sourceKey) {
             Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888).apply { eraseColor(l.color) }
+        }
+        SourceType.VIDEO -> VideoSource(ctx, l.param).also { v ->
+            v.onEnded = { val cur = program.firstOrNull { it.sourceKey == v.key }; if (cur != null) onVideoEnd?.invoke(cur) }
+        }
+        SourceType.TIMER, SourceType.LOWER_THIRD, SourceType.CAPTIONS -> DynamicTextSource(ctx, l.sourceKey)
+    }
+
+    /** Avisado quando um vídeo (sem repetição) termina — para ir à próxima cena, se configurado. */
+    @Volatile var onVideoEnd: ((Layer) -> Unit)? = null
+
+    // ---------- Elementos temporários (entram, ficam um tempo e saem) ----------
+
+    private val tempShow = java.util.concurrent.ConcurrentHashMap<String, LongArray>()
+    private val ANIM_NS = 450_000_000L
+
+    /** Mostra o elemento por [seconds] s (0 = até mandar esconder). Se já está na tela sem tempo, esconde. */
+    fun showTemp(id: String, seconds: Float) {
+        val now = System.nanoTime()
+        val cur = tempShow[id]
+        if (cur != null && cur[1] == Long.MAX_VALUE && seconds <= 0f) { cur[1] = now + ANIM_NS; return }
+        val end = if (seconds <= 0f) Long.MAX_VALUE else now + ANIM_NS + (seconds * 1e9).toLong()
+        tempShow[id] = longArrayOf(now, end)
+    }
+
+    fun hideTemp(id: String) { tempShow[id]?.let { it[1] = minOf(it[1], System.nanoTime() + ANIM_NS) } }
+    fun isTempShowing(id: String) = tempShow.containsKey(id)
+
+    private fun ease(t: Float) = 1f - (1f - t) * (1f - t) * (1f - t)
+
+    /** Progresso de entrada/saída (0 = fora, 1 = no lugar) ou -1 se não está na tela. */
+    private fun tempProgress(l: Layer, now: Long): Float {
+        if (!l.temp) return 1f
+        val st = tempShow[l.id] ?: return -1f
+        if (now >= st[1]) { tempShow.remove(l.id); return -1f }
+        val tin = ((now - st[0]).toFloat() / ANIM_NS).coerceIn(0f, 1f)
+        val tout = if (st[1] == Long.MAX_VALUE) 1f else ((st[1] - now).toFloat() / ANIM_NS).coerceIn(0f, 1f)
+        return ease(minOf(tin, tout))
+    }
+
+    // ---------- Desfoque por camada ----------
+
+    private var blurProg = 0
+    private var blurA: IntArray? = null // [fbo, tex]
+    private var blurB: IntArray? = null
+    private val BW = 640
+    private val BH = 360
+    private val fullQuad = java.nio.ByteBuffer.allocateDirect(32).order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer().apply {
+        put(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)); position(0)
+    }
+    private val identM = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+    private val viewport = IntArray(4)
+
+    private fun fbo(): IntArray {
+        val t = IntArray(1)
+        GLES20.glGenTextures(1, t, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t[0])
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, BW, BH, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        val f = IntArray(1)
+        GLES20.glGenFramebuffers(1, f, 0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, f[0])
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, t[0], 0)
+        return intArrayOf(f[0], t[0])
+    }
+
+    private fun blurPass(srcTex: Int, dst: IntArray, dx: Float, dy: Float) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, dst[0])
+        GLES20.glViewport(0, 0, BW, BH)
+        GLES20.glUseProgram(blurProg)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(blurProg, "uTex"), 0)
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(blurProg, "uDir"), dx / BW, dy / BH)
+        val a = GLES20.glGetAttribLocation(blurProg, "aPos")
+        GLES20.glEnableVertexAttribArray(a)
+        GLES20.glVertexAttribPointer(a, 2, GLES20.GL_FLOAT, false, 8, fullQuad)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(a)
+    }
+
+    /** Desenha a camada desfocada: renderiza numa textura menor, desfoca e devolve à cena. */
+    private fun drawBlurred(l: Layer, s: Source, x: Float, y: Float, w: Float, h: Float, o: Float, rx: Float, ry: Float) {
+        if (blurProg == 0) {
+            blurProg = GlUtil.program(BLUR_VS, BLUR_FS)
+            blurA = fbo(); blurB = fbo()
+        }
+        val a = blurA!!
+        val b = blurB!!
+        GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, viewport, 0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, a[0])
+        GLES20.glViewport(0, 0, BW, BH)
+        GLES20.glClearColor(0f, 0f, 0f, 0f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        renderer.draw(s.isOes, s.texId, 0f, 0f, 1f, 1f, tmpM, s.texMatrix, s.pack, 1f, 1f, 1f, 1f)
+        val k = 0.6f + l.blur.coerceIn(0f, 1f) * 3.2f
+        for (r in floatArrayOf(1f, 2.5f, 4.5f)) {
+            blurPass(a[1], b, r * k, 0f)
+            blurPass(b[1], a, 0f, r * k)
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glViewport(viewport[0], viewport[1], viewport[2], viewport[3])
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        renderer.draw(false, a[1], x, y, w, h, identM, identM, 0, o, o, o, o, rx, ry)
+    }
+
+    /** Desenha uma camada com animação de entrada/saída e desfoque, se houver. */
+    private fun drawLayer(l: Layer, s: Source, now: Long, editing: Boolean) {
+        var p = tempProgress(l, now)
+        if (p < 0f) {
+            if (!editing) return
+            p = 1f // na prévia, mostra apagadinho para você posicionar
+        }
+        var x = l.x
+        var y = l.y
+        var w = l.w
+        var h = l.h
+        var o = l.opacity
+        val showingPreviewGhost = l.temp && !tempShow.containsKey(l.id)
+        if (l.temp && !showingPreviewGhost) {
+            when (l.anim) {
+                "left" -> x -= (1f - p) * (l.x + l.w + 0.02f)
+                "right" -> x += (1f - p) * (1f - l.x + 0.02f)
+                "up" -> y += (1f - p) * (1f - l.y + 0.02f)
+                "zoom" -> { val k = 0.6f + 0.4f * p; x += l.w * (1f - k) / 2; y += l.h * (1f - k) / 2; w *= k; h *= k }
+            }
+            o *= p
+        }
+        if (showingPreviewGhost) o *= 0.3f
+        if (o <= 0.001f) return
+        layerMatrix(l, s)
+        val (rx, ry) = roundFor(l)
+        if (l.blur > 0.01f) drawBlurred(l, s, x, y, w, h, o, rx, ry)
+        else renderer.draw(s.isOes, s.texId, x, y, w, h, tmpM, s.texMatrix, s.pack, o, o, o, o, rx, ry)
+    }
+
+    private var lastProgram: List<Layer>? = null
+
+    /** Antes de desenhar: atualiza textos dinâmicos e liga/desliga os vídeos conforme a cena. */
+    private fun prepare(layers: List<Layer>) {
+        for (l in layers) {
+            if (!l.type.isDynamicText || !l.visible) continue
+            (sources[l.sourceKey] as? DynamicTextSource)?.sync(l)
+        }
+        if (layers !== lastProgram) {
+            lastProgram = layers
+            val onAir = layers.filter { it.type == SourceType.VIDEO && it.visible }.associateBy { it.sourceKey }
+            for ((k, s) in sources) {
+                if (s !is VideoSource) continue
+                val l = onAir[k]
+                s.setActive(l != null, l?.loop ?: true, l?.restart ?: true, l?.volume ?: 1f)
+            }
         }
     }
 
@@ -239,6 +398,7 @@ class Engine(private val ctx: Context) {
             if (s is LocalCameraSource) s.watchdog(now)
         }
         val layers = program
+        prepare(layers)
         // Prévia a 60 quadros/s (mais responsiva); gravação e live a 30.
         encodeTick = !encodeTick
         for (out in arrayOf(streamOut, recOut)) {
@@ -314,10 +474,7 @@ class Engine(private val ctx: Context) {
                 if (selection) drawPlaceholder(l, vpW, vpH)
                 continue
             }
-            layerMatrix(l, s)
-            val o = l.opacity
-            val (rx, ry) = roundFor(l)
-            renderer.draw(s.isOes, s.texId, l.x, l.y, l.w, l.h, tmpM, s.texMatrix, s.pack, o, o, o, o, rx, ry)
+            drawLayer(l, s, System.nanoTime(), selection)
         }
         if (selection) {
             // Contorno da cena (guia — não aparece na live nem na gravação)
@@ -521,6 +678,8 @@ class Engine(private val ctx: Context) {
     }
 
     @Volatile private var recBudget: RecBudget? = null
+    /** Avisado ao começar (true) e terminar (false) a gravação, com o nome do arquivo. */
+    @Volatile var onRecState: ((Boolean, String) -> Unit)? = null
     val recBytes get() = recBudget?.totalBytes ?: 0L
 
     /** Codificador da gravação: HEVC de hardware se houver, senão H.264 (perfil High). */
@@ -595,6 +754,7 @@ class Engine(private val ctx: Context) {
             recOut = out
             recorder = m
             sinks.add(m)
+            try { onRecState?.invoke(true, m.fileName) } catch (_: Exception) {}
             true
         } catch (e: Exception) {
             Log.e(TAG, "rec", e)
@@ -612,6 +772,7 @@ class Engine(private val ctx: Context) {
         recBudget = null
         recFormat = null
         m.close()
+        try { onRecState?.invoke(false, m.fileName) } catch (_: Exception) {}
         releaseAudioIfIdle()
     }
 
@@ -648,6 +809,26 @@ class Engine(private val ctx: Context) {
     companion object {
         const val FPS = 30
         const val PREVIEW_FPS = 60
+
+        private const val BLUR_VS = """
+attribute vec2 aPos;
+varying vec2 vUv;
+void main() { vUv = aPos; gl_Position = vec4(aPos * 2.0 - 1.0, 0.0, 1.0); }
+"""
+        private const val BLUR_FS = """
+precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uDir;
+void main() {
+  vec4 c = texture2D(uTex, vUv) * 0.227027;
+  c += texture2D(uTex, vUv + uDir * 1.384615) * 0.316216;
+  c += texture2D(uTex, vUv - uDir * 1.384615) * 0.316216;
+  c += texture2D(uTex, vUv + uDir * 3.230769) * 0.070270;
+  c += texture2D(uTex, vUv - uDir * 3.230769) * 0.070270;
+  gl_FragColor = c;
+}
+"""
         const val MAIN = "main"
         const val FLOAT = "float"
 

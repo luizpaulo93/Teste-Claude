@@ -139,9 +139,12 @@ class Mp4Output(private val ctx: Context, private val engine: Engine) : MediaSin
     private var aTrack = -1
     private var baseUs = -1L
     private val since = SystemClock.elapsedRealtime()
+    var fileName = ""
+        private set
 
     fun open() {
         val name = "EstudioLive_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
+        fileName = name
         if (Build.VERSION.SDK_INT >= 29) {
             val v = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, name)

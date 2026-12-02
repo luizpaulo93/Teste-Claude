@@ -85,6 +85,8 @@ object Prefs {
     fun setCamIndex(c: Context, v: Int) = p(c).edit().putInt("camidx", v).apply()
     fun lastColor(c: Context) = p(c).getInt("lastcolor", 0xFF1F2228.toInt())
     fun setLastColor(c: Context, v: Int) = p(c).edit().putInt("lastcolor", v).apply()
+    fun captions(c: Context) = p(c).getBoolean("captions", false)
+    fun setCaptions(c: Context, v: Boolean) = p(c).edit().putBoolean("captions", v).apply()
     fun camMic(c: Context) = p(c).getString("cammic", "default")!!
     fun setCamMic(c: Context, v: String) = p(c).edit().putString("cammic", v).apply()
 }
@@ -129,12 +131,12 @@ object Mics {
 }
 
 object TextRenderer {
-    fun render(text: String, size: Float, color: Int, bg: Int): Bitmap {
+    fun render(text: String, size: Float, color: Int, bg: Int, ctx: Context? = null, font: String = "",
+               outline: Boolean = false, glow: Boolean = false, accent: Int = color): Bitmap {
         val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = size
             this.color = color
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            if (bg ushr 24 == 0) setShadowLayer(size * 0.08f, 0f, size * 0.04f, 0xAA000000.toInt())
+            typeface = if (ctx != null) com.luizpaulo.estudiolive.engine.Fonts.typeface(ctx, font) else Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
         val lines = (if (text.isEmpty()) " " else text).split("\n")
         val pad = size * 0.35f
@@ -149,7 +151,7 @@ object TextRenderer {
         }
         var y = pad - p.ascent()
         for (line in lines) {
-            c.drawText(line, pad, y, p)
+            com.luizpaulo.estudiolive.engine.Styler.draw(c, line, pad, y, p, outline, glow || false, accent)
             y += lineH
         }
         return bmp

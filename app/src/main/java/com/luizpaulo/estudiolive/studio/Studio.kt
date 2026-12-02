@@ -5,6 +5,7 @@ import com.luizpaulo.estudiolive.engine.Engine
 import com.luizpaulo.estudiolive.model.Layer
 import com.luizpaulo.estudiolive.model.Scene
 import com.luizpaulo.estudiolive.model.SceneStore
+import com.luizpaulo.estudiolive.model.SourceType
 import com.luizpaulo.estudiolive.model.newId
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -15,11 +16,39 @@ object Studio {
     var selectedId: String? = null
         private set
 
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+
     var engine: Engine? = null
         set(v) {
             field = v
+            v?.onVideoEnd = { l ->
+                // Vídeo de abertura/encerramento terminou: vai para a próxima cena, se configurado.
+                if (l.onEnd == "next") main.post { if (scenes.size > 1) selectScene((currentIndex + 1) % scenes.size) }
+            }
             push(sources = true)
         }
+
+    // ---------- Elementos temporários ----------
+
+    /** Atalhos da cena atual (nomes dos grupos de elementos temporários). */
+    fun groups(): List<String> = current().layers.filter { it.temp && it.group.isNotBlank() }.map { it.group }.distinct()
+
+    /** Dispara um elemento: entra, fica o tempo programado e sai. Cronômetro temporário conta e some no zero. */
+    fun show(l: Layer) {
+        val e = engine ?: return
+        if (l.type == SourceType.TIMER && l.timerMode == "down") {
+            com.luizpaulo.estudiolive.engine.Timers.reset(l.id)
+            com.luizpaulo.estudiolive.engine.Timers.start(l.id)
+            e.showTemp(l.id, l.timerSecs + 1.5f)
+        } else {
+            e.showTemp(l.id, l.duration)
+        }
+    }
+
+    /** Dispara todos os elementos de um atalho de uma vez. */
+    fun trigger(group: String) {
+        current().layers.filter { it.temp && it.group == group }.forEach { show(it) }
+    }
 
     fun init(ctx: Context) {
         if (!::store.isInitialized) store = SceneStore(ctx.applicationContext)

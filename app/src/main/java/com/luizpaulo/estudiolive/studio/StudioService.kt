@@ -30,6 +30,20 @@ class StudioService : Service() {
         private set
     lateinit var controls: FloatingControls
         private set
+    lateinit var captions: LiveCaptions
+        private set
+
+    /** Liga/desliga as legendas automáticas. */
+    fun setCaptions(on: Boolean) {
+        com.luizpaulo.estudiolive.util.Prefs.setCaptions(this, on)
+        if (on) {
+            engine.audio.micTap = { buf, n -> captions.feed(buf, n) }
+            captions.start()
+        } else {
+            engine.audio.micTap = null
+            captions.stop()
+        }
+    }
     private var wake: android.os.PowerManager.WakeLock? = null
     private var wifi: android.net.wifi.WifiManager.WifiLock? = null
 
@@ -64,6 +78,9 @@ class StudioService : Service() {
         Studio.init(this)
         engine = Engine(this)
         floating = FloatingCamera(this)
+        captions = LiveCaptions(this)
+        engine.onRecState = { started, name -> if (started) captions.recordingStarted() else captions.recordingStopped(name) }
+        if (com.luizpaulo.estudiolive.util.Prefs.captions(this)) setCaptions(true)
         controls = FloatingControls(this)
         instance = this
         Studio.engine = engine
@@ -147,6 +164,7 @@ class StudioService : Service() {
     }
 
     override fun onDestroy() {
+        try { captions.stop() } catch (_: Exception) {}
         try { wake?.release() } catch (_: Exception) {}
         try { wifi?.release() } catch (_: Exception) {}
         hideOverlays()
