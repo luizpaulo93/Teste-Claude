@@ -32,6 +32,27 @@ object Prefs {
     fun setServer(c: Context, v: String) = p(c).edit().putString("server", v).apply()
     fun key(c: Context) = p(c).getString("key", "")!!
     fun setKey(c: Context, v: String) = p(c).edit().putString("key", v).apply()
+    // YouTube (conta conectada)
+    fun ytConnected(c: Context) = p(c).getBoolean("ytconn", false)
+    fun setYtConnected(c: Context, v: Boolean) = p(c).edit().putBoolean("ytconn", v).apply()
+    fun ytChannel(c: Context) = p(c).getString("ytchan", "")!!
+    fun setYtChannel(c: Context, v: String) = p(c).edit().putString("ytchan", v).apply()
+    fun useManualKey(c: Context) = p(c).getBoolean("manualkey", false)
+    fun setUseManualKey(c: Context, v: Boolean) = p(c).edit().putBoolean("manualkey", v).apply()
+    fun ytTitle(c: Context) = p(c).getString("yttitle", "")!!
+    fun setYtTitle(c: Context, v: String) = p(c).edit().putString("yttitle", v).apply()
+    fun ytDesc(c: Context) = p(c).getString("ytdesc", "")!!
+    fun setYtDesc(c: Context, v: String) = p(c).edit().putString("ytdesc", v).apply()
+    fun ytPrivacy(c: Context) = p(c).getString("ytpriv", "unlisted")!!
+    fun setYtPrivacy(c: Context, v: String) = p(c).edit().putString("ytpriv", v).apply()
+    fun ytKids(c: Context) = p(c).getBoolean("ytkids", false)
+    fun setYtKids(c: Context, v: Boolean) = p(c).edit().putBoolean("ytkids", v).apply()
+    fun ytThumb(c: Context) = p(c).getBoolean("ytthumb", false)
+    fun setYtThumb(c: Context, v: Boolean) = p(c).edit().putBoolean("ytthumb", v).apply()
+    fun ytStreamId(c: Context) = p(c).getString("ytstream", "")!!
+    fun setYtStreamId(c: Context, v: String) = p(c).edit().putString("ytstream", v).apply()
+    fun ytBroadcast(c: Context) = p(c).getString("ytbcast", "")!!
+    fun setYtBroadcast(c: Context, v: String) = p(c).edit().putString("ytbcast", v).apply()
     fun mic(c: Context) = p(c).getString("mic", "default")!!
     fun setMic(c: Context, v: String) = p(c).edit().putString("mic", v).apply()
     fun sysAudio(c: Context) = p(c).getBoolean("sys", false)

@@ -1,6 +1,11 @@
 package com.luizpaulo.estudiolive.studio
 
 import android.app.PendingIntent
+import android.graphics.BitmapFactory
+import android.widget.ImageView
+import androidx.activity.result.IntentSenderRequest
+import com.google.android.gms.auth.api.identity.Identity
+import kotlin.concurrent.thread
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
 import android.content.BroadcastReceiver
@@ -560,16 +565,8 @@ class StudioActivity : AppCompatActivity() {
 
     /** Botão de transmissão da janelinha (sem diálogos). */
     private fun pipLive() {
-        val e = engine ?: return
-        if (e.rtmp != null) {
-            e.stopStream()
-            releaseProjectionIfIdle()
-        } else {
-            val key = Prefs.key(this)
-            if (key.isEmpty()) { toast("Configure a chave do YouTube no app primeiro."); return }
-            withProjection { e.startStream(Prefs.server(this), key) }
-        }
-        poll.run()
+        StudioControl.toggle(this, StudioControl.LIVE)
+        ui.postDelayed({ poll.run() }, 300)
     }
 
     override fun onUserLeaveHint() {
@@ -989,49 +986,128 @@ class StudioActivity : AppCompatActivity() {
         sheet.show()
     }
 
-    // ---------- Ajustes de transmissão ----------
+    // ---------- Conta do YouTube ----------
 
-    private fun showSettings(startAfter: Boolean = false) {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(8), dp(22), 0) }
-        val res = MaterialButtonToggleGroup(this).apply { isSingleSelection = true; isSelectionRequired = true }
-        val b720 = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply { id = View.generateViewId(); text = "720p" }
-        val b1080 = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply { id = View.generateViewId(); text = "1080p" }
-        res.addView(b720); res.addView(b1080)
-        res.check(if (Prefs.resolution(this) >= 1080) b1080.id else b720.id)
-        val kbps = EditText(this).apply { hint = "Qualidade (kbps)"; inputType = InputType.TYPE_CLASS_NUMBER; setText(Prefs.bitrateKbps(this@StudioActivity).toString()) }
-        val server = EditText(this).apply { hint = "Servidor"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI; setText(Prefs.server(this@StudioActivity)) }
-        val key = EditText(this).apply { hint = "Chave de transmissão do YouTube"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD; setText(Prefs.key(this@StudioActivity)) }
-        fun label(t: String) = TextView(this).apply { text = t; textSize = 13f; setTextColor(Color.parseColor("#9A9DA6")); setPadding(0, dp(14), 0, dp(4)) }
-        fun group(labels: List<String>, sel: Int): Pair<MaterialButtonToggleGroup, List<Int>> {
-            val g = MaterialButtonToggleGroup(this).apply { isSingleSelection = true; isSelectionRequired = true }
-            val ids = labels.map { t ->
-                val b = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)
-                b.id = View.generateViewId(); b.text = t; b.isAllCaps = false
-                g.addView(b, LinearLayout.LayoutParams(0, -2, 1f)); b.id
-            }
-            g.check(ids[sel.coerceIn(0, ids.size - 1)])
-            return g to ids
+    private var pendingYt: ((String) -> Unit)? = null
+    private val ytAuthLauncher = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
+        val action = pendingYt
+        pendingYt = null
+        try {
+            val res = Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(r.data)
+            val t = res.accessToken
+            if (t != null) action?.invoke(t) else toast("Conexão cancelada.")
+        } catch (e: Exception) {
+            longToast(YouTubeLive.describe(e))
         }
+    }
+
+    private fun longToast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+    /** Garante o acesso à conta (pede login/permissão só quando precisa). */
+    private fun withYouTube(onError: () -> Unit = {}, action: (String) -> Unit) {
+        YouTubeLive.authorize(this,
+            onToken = action,
+            onNeedUi = { pi ->
+                pendingYt = action
+                ytAuthLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+            },
+            onError = { longToast(it); onError() })
+    }
+
+    private fun connectYouTube(onDone: () -> Unit) {
+        withYouTube { t ->
+            thread {
+                val title = try {
+                    YouTubeApi.channelTitle(t)
+                } catch (e: Exception) {
+                    runOnUiThread { longToast(e.message ?: "Erro ao ler o canal") }
+                    return@thread
+                }
+                runOnUiThread {
+                    Prefs.setYtConnected(this, true)
+                    Prefs.setYtChannel(this, title ?: "Seu canal")
+                    Prefs.setUseManualKey(this, false)
+                    toast("YouTube conectado: ${title ?: ""}")
+                    onDone()
+                }
+            }
+        }
+    }
+
+    // ---------- Ajustes ----------
+
+    private fun label(t: String) = TextView(this).apply {
+        text = t; textSize = 13f; setTextColor(Color.parseColor("#9A9DA6")); setPadding(0, dp(14), 0, dp(4))
+    }
+
+    private fun group(labels: List<String>, sel: Int): Pair<MaterialButtonToggleGroup, List<Int>> {
+        val g = MaterialButtonToggleGroup(this).apply { isSingleSelection = true; isSelectionRequired = true }
+        val ids = labels.map { t ->
+            val b = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)
+            b.id = View.generateViewId(); b.text = t; b.isAllCaps = false
+            g.addView(b, LinearLayout.LayoutParams(0, -2, 1f)); b.id
+        }
+        g.check(ids[sel.coerceIn(0, ids.size - 1)])
+        return g to ids
+    }
+
+    private fun showSettings() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(8), dp(22), 0) }
         val recResList = listOf(720, 1080, 1440)
         val (recRes, recResIds) = group(listOf("720p", "1080p", "1440p"), recResList.indexOf(Prefs.recRes(this)).coerceAtLeast(1))
         val (recQ, recQIds) = group(listOf("Leve", "Equilibrado", "Máxima"), Prefs.recQuality(this))
+        val (res, resIds) = group(listOf("720p", "1080p"), if (Prefs.resolution(this) >= 1080) 1 else 0)
+        val kbps = EditText(this).apply { hint = "Qualidade da live (kbps)"; inputType = InputType.TYPE_CLASS_NUMBER; setText(Prefs.bitrateKbps(this@StudioActivity).toString()) }
 
+        // Conta do YouTube
+        val account = TextView(this).apply { textSize = 15f; setTextColor(Color.WHITE) }
+        val accountBtn = MaterialButton(this).apply { isAllCaps = false }
+        fun refreshAccount() {
+            if (Prefs.ytConnected(this)) {
+                account.text = "● ${Prefs.ytChannel(this)}"
+                accountBtn.text = "Desconectar"
+            } else {
+                account.text = "Nenhuma conta conectada"
+                accountBtn.text = "Conectar conta do YouTube"
+            }
+        }
+        accountBtn.setOnClickListener {
+            if (Prefs.ytConnected(this)) {
+                Prefs.setYtConnected(this, false); Prefs.setYtChannel(this, ""); refreshAccount()
+            } else connectYouTube { refreshAccount() }
+        }
+        refreshAccount()
+
+        // Chave manual (outras plataformas)
+        val manual = MaterialSwitch(this).apply { text = "Usar chave manual (Twitch, Facebook, outros)"; isChecked = Prefs.useManualKey(this@StudioActivity) }
+        val server = EditText(this).apply { hint = "Servidor RTMP"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI; setText(Prefs.server(this@StudioActivity)) }
+        val key = EditText(this).apply { hint = "Chave de transmissão"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD; setText(Prefs.key(this@StudioActivity)) }
+        fun refreshManual() { val v = if (manual.isChecked) View.VISIBLE else View.GONE; server.visibility = v; key.visibility = v }
+        manual.setOnCheckedChangeListener { _, _ -> refreshManual() }
+        refreshManual()
+
+        box.addView(label("Conta do YouTube"))
+        box.addView(account)
+        box.addView(accountBtn, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(6) })
         box.addView(label("Gravação — resolução"))
         box.addView(recRes)
         box.addView(label("Gravação — tamanho do arquivo"))
         box.addView(recQ)
-        box.addView(label("Transmissão (YouTube)"))
+        box.addView(label("Transmissão"))
         box.addView(res)
         box.addView(kbps)
+        box.addView(manual, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
         box.addView(server)
         box.addView(key)
+
         MaterialAlertDialogBuilder(this).setTitle("Ajustes").setView(android.widget.ScrollView(this).apply { addView(box) })
             .setPositiveButton("Salvar") { _, _ ->
-                val r = if (res.checkedButtonId == b1080.id) 1080 else 720
+                val r = if (resIds.indexOf(res.checkedButtonId) == 1) 1080 else 720
                 Prefs.setResolution(this, r)
                 Prefs.setRecRes(this, recResList[recResIds.indexOf(recRes.checkedButtonId).coerceAtLeast(0)])
                 Prefs.setRecQuality(this, recQIds.indexOf(recQ.checkedButtonId).coerceAtLeast(0))
                 Prefs.setBitrateKbps(this, kbps.text.toString().toIntOrNull()?.coerceIn(500, 20000) ?: 4500)
+                Prefs.setUseManualKey(this, manual.isChecked)
                 Prefs.setServer(this, server.text.toString().trim().ifEmpty { "rtmp://a.rtmp.youtube.com/live2" })
                 Prefs.setKey(this, key.text.toString().trim())
                 val e = engine
@@ -1039,9 +1115,106 @@ class StudioActivity : AppCompatActivity() {
                     if (e.isEncoding && (r == 720) != (e.canvasH == 720)) toast("A resolução muda quando parar de transmitir/gravar.")
                     e.setResolution(r)
                 }
-                if (startAfter && Prefs.key(this).isNotEmpty()) toggleLive()
             }
             .setNegativeButton("Cancelar", null).show()
+    }
+
+    // ---------- Nova live no YouTube ----------
+
+    private var thumbPreview: ImageView? = null
+    private var thumbSwitch: MaterialSwitch? = null
+    private val thumbPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        thread {
+            val ok = YouTubeLive.saveThumb(this, uri)
+            runOnUiThread {
+                if (!ok) { toast("Não consegui abrir a imagem."); return@runOnUiThread }
+                thumbPreview?.setImageBitmap(BitmapFactory.decodeFile(YouTubeLive.thumbFile(this).absolutePath))
+                thumbPreview?.visibility = View.VISIBLE
+                thumbSwitch?.isChecked = true
+            }
+        }
+    }
+
+    private fun showGoLive() {
+        val o = YouTubeLive.lastOptions(this)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(4), dp(22), 0) }
+        val title = EditText(this).apply { hint = "Título"; setText(o.title); setSelection(text.length) }
+        val desc = EditText(this).apply {
+            hint = "Descrição (opcional)"; setText(o.description)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE; maxLines = 4
+        }
+        val privacyValues = listOf("public", "unlisted", "private")
+        val (privacy, privacyIds) = group(listOf("Público", "Não listado", "Privado"), privacyValues.indexOf(o.privacy).coerceAtLeast(1))
+        val (kids, kidsIds) = group(listOf("Não", "Sim"), if (o.kids) 1 else 0)
+        val preview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            val f = YouTubeLive.thumbFile(this@StudioActivity)
+            if (f.exists()) setImageBitmap(BitmapFactory.decodeFile(f.absolutePath)) else visibility = View.GONE
+        }
+        val sendThumb = MaterialSwitch(this).apply { text = "Enviar capa"; isChecked = o.thumb }
+        val pick = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            text = "Escolher capa"; isAllCaps = false
+            setOnClickListener { thumbPicker.launch(arrayOf("image/*")) }
+        }
+        thumbPreview = preview
+        thumbSwitch = sendThumb
+
+        box.addView(TextView(this).apply {
+            text = "Canal: ${Prefs.ytChannel(this@StudioActivity)}"; textSize = 13f; setTextColor(Color.parseColor("#9A9DA6"))
+        })
+        box.addView(title)
+        box.addView(desc)
+        box.addView(label("Visibilidade"))
+        box.addView(privacy)
+        box.addView(label("Conteúdo feito para crianças?"))
+        box.addView(kids)
+        box.addView(label("Capa"))
+        box.addView(preview, LinearLayout.LayoutParams(dp(224), dp(126)))
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        row.addView(pick)
+        row.addView(sendThumb, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(12) })
+        box.addView(row)
+
+        MaterialAlertDialogBuilder(this).setTitle("Nova live no YouTube")
+            .setView(android.widget.ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Iniciar live") { _, _ ->
+                val opt = YouTubeLive.Options(
+                    title = title.text.toString().trim().ifEmpty { o.title },
+                    description = desc.text.toString().trim(),
+                    privacy = privacyValues[privacyIds.indexOf(privacy.checkedButtonId).coerceAtLeast(0)],
+                    kids = kidsIds.indexOf(kids.checkedButtonId) == 1,
+                    thumb = sendThumb.isChecked && YouTubeLive.thumbFile(this).exists(),
+                )
+                Prefs.setYtTitle(this, opt.title)
+                Prefs.setYtDesc(this, opt.description)
+                Prefs.setYtPrivacy(this, opt.privacy)
+                Prefs.setYtKids(this, opt.kids)
+                Prefs.setYtThumb(this, opt.thumb)
+                startYouTubeLive(opt)
+            }
+            .setNegativeButton("Cancelar", null)
+            .setOnDismissListener { thumbPreview = null; thumbSwitch = null }
+            .show()
+    }
+
+    private fun startYouTubeLive(opt: YouTubeLive.Options) {
+        val e = engine ?: return
+        val progress = MaterialAlertDialogBuilder(this).setTitle("YouTube").setMessage("Conectando…").setCancelable(false).create()
+        progress.show()
+        withYouTube(onError = { progress.dismiss() }) { t ->
+            YouTubeLive.prepare(this, t, opt,
+                onProgress = { msg -> if (progress.isShowing) progress.setMessage(msg) else longToast(msg) },
+                onDone = { server, key ->
+                    progress.dismiss()
+                    withProjection {
+                        e.startStream(server, key)
+                        poll.run()
+                        toast("Ao vivo! A live aparece no YouTube em alguns segundos.")
+                    }
+                },
+                onError = { msg -> progress.dismiss(); longToast(msg) })
+        }
     }
 
     // ---------- Transmitir e gravar ----------
@@ -1050,15 +1223,26 @@ class StudioActivity : AppCompatActivity() {
         val e = engine ?: return
         if (e.rtmp != null) {
             MaterialAlertDialogBuilder(this).setTitle("Encerrar transmissão?")
-                .setPositiveButton("Encerrar") { _, _ -> e.stopStream(); releaseProjectionIfIdle(); poll.run() }
+                .setPositiveButton("Encerrar") { _, _ ->
+                    e.stopStream()
+                    YouTubeLive.end(this)
+                    releaseProjectionIfIdle()
+                    poll.run()
+                }
                 .setNegativeButton("Continuar", null).show()
             return
         }
-        val key = Prefs.key(this)
-        if (key.isEmpty()) { showSettings(startAfter = true); return }
-        withProjection {
-            e.startStream(Prefs.server(this), key)
-            poll.run()
+        when {
+            Prefs.useManualKey(this) && Prefs.key(this).isNotEmpty() ->
+                withProjection { e.startStream(Prefs.server(this), Prefs.key(this)); poll.run() }
+            Prefs.ytConnected(this) && !Prefs.useManualKey(this) -> showGoLive()
+            else -> MaterialAlertDialogBuilder(this)
+                .setTitle("Fazer live")
+                .setMessage("Conecte sua conta do YouTube para criar a live direto pelo app: título, visibilidade, público infantil e capa.")
+                .setPositiveButton("Conectar YouTube") { _, _ -> connectYouTube { showGoLive() } }
+                .setNeutralButton("Chave manual") { _, _ -> showSettings() }
+                .setNegativeButton("Cancelar", null)
+                .show()
         }
     }
 

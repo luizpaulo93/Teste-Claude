@@ -43,29 +43,54 @@ object StudioControl {
                 Toast.makeText(ctx, "Vídeo salvo em Filmes/EstudioLive", Toast.LENGTH_SHORT).show()
             } else {
                 e.stopStream()
+                YouTubeLive.end(ctx)
             }
             if (e.rtmp == null && e.recorder == null) StudioService.instance?.stopProjection()
             return
         }
-        if (action == LIVE && Prefs.key(ctx).isEmpty()) {
-            Toast.makeText(ctx, "Configure a chave do YouTube no app primeiro.", Toast.LENGTH_LONG).show()
+        if (action == REC) { launch(ctx, REC, "", ""); return }
+
+        // Live pela conta conectada (com o título/visibilidade/capa da última live)
+        if (!Prefs.useManualKey(ctx) && Prefs.ytConnected(ctx)) {
+            Toast.makeText(ctx, "Criando a live no YouTube…", Toast.LENGTH_SHORT).show()
+            YouTubeLive.authorize(ctx,
+                onToken = { t ->
+                    YouTubeLive.prepare(ctx, t, YouTubeLive.lastOptions(ctx),
+                        onProgress = {},
+                        onDone = { server, key -> launch(ctx, LIVE, server, key) },
+                        onError = { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() })
+                },
+                onNeedUi = {
+                    Toast.makeText(ctx, "Abra o app para confirmar a conta do YouTube.", Toast.LENGTH_LONG).show()
+                },
+                onError = { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() })
             return
         }
+        if (Prefs.key(ctx).isEmpty()) {
+            Toast.makeText(ctx, "Conecte a conta do YouTube nos ajustes do app.", Toast.LENGTH_LONG).show()
+            return
+        }
+        launch(ctx, LIVE, Prefs.server(ctx), Prefs.key(ctx))
+    }
+
+    /** Pede a captura de tela se a cena usar, e então começa. */
+    fun launch(ctx: Context, action: String, server: String, key: String) {
+        val e = engine() ?: return
         if (needsProjection() && e.projection == null) {
             ctx.startActivity(Intent(ctx, ProjectionActivity::class.java)
-                .putExtra("action", action)
+                .putExtra("action", action).putExtra("server", server).putExtra("key", key)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } else {
-            start(ctx, action)
+            start(ctx, action, server, key)
         }
     }
 
-    fun start(ctx: Context, action: String) {
+    fun start(ctx: Context, action: String, server: String = "", key: String = "") {
         val e = engine() ?: return
         if (action == REC) {
             if (!e.startRecording()) Toast.makeText(ctx, "Não foi possível gravar.", Toast.LENGTH_SHORT).show()
         } else {
-            e.startStream(Prefs.server(ctx), Prefs.key(ctx))
+            e.startStream(server, key)
         }
     }
 }
@@ -75,9 +100,11 @@ class ProjectionActivity : ComponentActivity() {
     private val launcher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         val data = r.data
         val action = intent.getStringExtra("action") ?: StudioControl.REC
+        val server = intent.getStringExtra("server") ?: ""
+        val key = intent.getStringExtra("key") ?: ""
         if (r.resultCode == RESULT_OK && data != null) StudioService.instance?.onProjectionResult(r.resultCode, data)
         val app = applicationContext
-        Handler(Looper.getMainLooper()).postDelayed({ StudioControl.start(app, action) }, 300)
+        Handler(Looper.getMainLooper()).postDelayed({ StudioControl.start(app, action, server, key) }, 300)
         finish()
     }
 
