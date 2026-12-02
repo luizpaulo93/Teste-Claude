@@ -100,6 +100,53 @@ void main() {
   gl_FragColor = vec4(r, 1.0);
 }
 """
+        /*
+         * Refinamento da máscara (filtro bilateral conjunto, como no Google Meet):
+         * a máscara da IA (baixa resolução) é ajustada às bordas reais da imagem em alta
+         * resolução — fios de cabelo e contornos são respeitados — e suavizada no tempo.
+         */
+        private const val FS_REFINE = """
+precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uImg;
+uniform sampler2D uMask;
+uniform sampler2D uPrev;
+uniform vec2 uMaskTexel;
+uniform float uBlend;
+void main() {
+  vec3 c0 = texture2D(uImg, vUv).rgb;
+  float sum = 0.0;
+  float ws = 0.0;
+  for (int y = -2; y <= 2; y++) {
+    for (int x = -2; x <= 2; x++) {
+      vec2 uv = vUv + vec2(float(x), float(y)) * uMaskTexel;
+      vec3 c = texture2D(uImg, uv).rgb;
+      float m = texture2D(uMask, vec2(uv.x, 1.0 - uv.y)).r;
+      vec3 d = c - c0;
+      float w = exp(-dot(d, d) * 40.0 - float(x * x + y * y) * 0.22);
+      sum += m * w;
+      ws += w;
+    }
+  }
+  float m = sum / ws;
+  float p = texture2D(uPrev, vUv).r;
+  m = mix(p, m, uBlend);
+  gl_FragColor = vec4(m, m, m, 1.0);
+}
+"""
+        // Reduz e "apaga" a pessoa antes de desfocar (evita o halo/silhueta no fundo desfocado).
+        private const val FS_MASKDOWN = """
+precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uTex;
+uniform sampler2D uMask;
+uniform vec2 uEdge;
+void main() {
+  vec3 c = texture2D(uTex, vUv).rgb;
+  float k = 1.0 - smoothstep(uEdge.x, uEdge.y, texture2D(uMask, vUv).r);
+  gl_FragColor = vec4(c * k, k);
+}
+"""
         // uMode: 0 = imagem; 1 = fundo desfocado; 2 = fundo cor sólida; 3 = só a máscara (transparência)
         private const val FS_COMP = """
 precision mediump float;
@@ -110,15 +157,17 @@ uniform sampler2D uMask;
 uniform float uMode;
 uniform float uHasMask;
 uniform vec3 uSolid;
+uniform vec2 uEdge;
 void main() {
   vec4 fg = texture2D(uFg, vUv);
   float m = 1.0;
-  if (uHasMask > 0.5) {
-    m = texture2D(uMask, vec2(vUv.x, 1.0 - vUv.y)).r;
-    m = smoothstep(0.30, 0.80, m);
-  }
+  if (uHasMask > 0.5) m = smoothstep(uEdge.x, uEdge.y, texture2D(uMask, vUv).r);
   if (uMode < 0.5) gl_FragColor = fg;
-  else if (uMode < 1.5) gl_FragColor = vec4(mix(texture2D(uBg, vUv).rgb, fg.rgb, m), 1.0);
+  else if (uMode < 1.5) {
+    vec4 b = texture2D(uBg, vUv);
+    vec3 bg = b.a > 0.03 ? b.rgb / b.a : fg.rgb;
+    gl_FragColor = vec4(mix(bg, fg.rgb, m), 1.0);
+  }
   else if (uMode < 2.5) gl_FragColor = vec4(mix(uSolid, fg.rgb, m), 1.0);
   else gl_FragColor = vec4(m, m, m, 1.0);
 }
@@ -172,6 +221,8 @@ void main() {
     private var pBlur = 0
     private var pBeauty = 0
     private var pComp = 0
+    private var pRefine = 0
+    private var pMaskDown = 0
     private val quad: FloatBuffer = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
         put(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)); position(0)
     }
@@ -181,6 +232,10 @@ void main() {
     @Volatile var beauty = 0f
     @Volatile var bright = 0f
     @Volatile var mirror = false
+    /** Suavidade da borda do recorte (0 = nítida, 1 = bem suave). */
+    @Volatile var edge = 0.4f
+    /** Intensidade do desfoque do fundo (0..1). */
+    @Volatile var blurAmount = 0.6f
 
     private var outW = 1280
     private var outH = 720
@@ -194,6 +249,11 @@ void main() {
     private var seg: Fbo? = null
     private var maskTex = 0
     private var hasMask = false
+    private var maskW = 256
+    private var maskH = 256
+    private var refA: Fbo? = null
+    private var refB: Fbo? = null
+    private var refFirst = true
     private val offsets = FloatArray(32)
 
     private var enc: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -226,6 +286,8 @@ void main() {
             pBlur = GlUtil.program(VS, FS_BLUR)
             pBeauty = GlUtil.program(VS, FS_BEAUTY)
             pComp = GlUtil.program(VS, FS_COMP)
+            pRefine = GlUtil.program(VS, FS_REFINE)
+            pMaskDown = GlUtil.program(VS, FS_MASKDOWN)
             camTex = GlUtil.oesTexture()
             camST = SurfaceTexture(camTex)
             camST.setOnFrameAvailableListener({ drawFrame() }, gl)
@@ -252,7 +314,10 @@ void main() {
     }
 
     private fun allocate() {
-        listOf(base, smooth, blurA, blurB, seg).forEach { it?.release() }
+        listOf(base, smooth, blurA, blurB, seg, refA, refB).forEach { it?.release() }
+        refA = Fbo(maxOf(16, outW / 2), maxOf(16, outH / 2))
+        refB = Fbo(maxOf(16, outW / 2), maxOf(16, outH / 2))
+        refFirst = true
         base = Fbo(outW, outH)
         smooth = Fbo(outW, outH)
         blurA = Fbo(maxOf(16, outW / 4), maxOf(16, outH / 4))
@@ -348,15 +413,42 @@ void main() {
         drawQuad(pBlur)
     }
 
+    private fun edgeRange(): Pair<Float, Float> {
+        val soft = 0.04f + edge.coerceIn(0f, 1f) * 0.30f
+        val center = 0.46f // leve tendência a manter cabelo e contornos
+        return (center - soft).coerceAtLeast(0.01f) to (center + soft).coerceAtMost(0.99f)
+    }
+
     private fun composite(fg: Int, mode: Int) {
         GLES20.glUseProgram(pComp)
         tex(0, GLES20.GL_TEXTURE_2D, fg, pComp, "uFg")
         tex(1, GLES20.GL_TEXTURE_2D, blurA?.tex ?: fg, pComp, "uBg")
-        tex(2, GLES20.GL_TEXTURE_2D, maskTex, pComp, "uMask")
+        tex(2, GLES20.GL_TEXTURE_2D, refined()?.tex ?: maskTex, pComp, "uMask")
         GLES20.glUniform1f(GLES20.glGetUniformLocation(pComp, "uMode"), mode.toFloat())
         GLES20.glUniform1f(GLES20.glGetUniformLocation(pComp, "uHasMask"), if (hasMask) 1f else 0f)
+        val (e0, e1) = edgeRange()
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(pComp, "uEdge"), e0, e1)
         GLES20.glUniform3f(GLES20.glGetUniformLocation(pComp, "uSolid"), 0.12f, 0.13f, 0.16f)
         drawQuad(pComp)
+    }
+
+    /** Última máscara refinada (alterna entre refA e refB). */
+    private var refIsA = true
+    private fun refined(): Fbo? = if (!hasMask) null else if (refIsA) refA else refB
+
+    private fun refine(fg: Fbo) {
+        val dst = (if (refIsA) refB else refA) ?: return
+        val prev = (if (refIsA) refA else refB) ?: return
+        dst.bind()
+        GLES20.glUseProgram(pRefine)
+        tex(0, GLES20.GL_TEXTURE_2D, fg.tex, pRefine, "uImg")
+        tex(1, GLES20.GL_TEXTURE_2D, maskTex, pRefine, "uMask")
+        tex(2, GLES20.GL_TEXTURE_2D, prev.tex, pRefine, "uPrev")
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(pRefine, "uMaskTexel"), 1f / maskW, 1f / maskH)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(pRefine, "uBlend"), if (refFirst) 1f else 0.6f)
+        drawQuad(pRefine)
+        refFirst = false
+        refIsA = !refIsA
     }
 
     private fun drawFrame() {
@@ -400,15 +492,30 @@ void main() {
 
             // 3) recorte da pessoa (IA) e fundo desfocado
             val mode = bgMode
+            if (mode == BG_NONE && hasMask) { hasMask = false; refFirst = true }
             if (mode != BG_NONE) {
                 requestSegmentation(fg)
+                if (hasMask) refine(fg)
                 if (mode == BG_BLUR) {
                     val a = blurA!!
                     val bb = blurB!!
-                    copy(fg.tex, a, false)
-                    blur(a, bb, 1f, 0f); blur(bb, a, 0f, 1f)
-                    blur(a, bb, 2.5f, 0f); blur(bb, a, 0f, 2.5f)
-                    blur(a, bb, 4f, 0f); blur(bb, a, 0f, 4f)
+                    val ref = refined()
+                    if (ref != null) {
+                        a.bind()
+                        GLES20.glUseProgram(pMaskDown)
+                        tex(0, GLES20.GL_TEXTURE_2D, fg.tex, pMaskDown, "uTex")
+                        tex(1, GLES20.GL_TEXTURE_2D, ref.tex, pMaskDown, "uMask")
+                        val (e0, e1) = edgeRange()
+                        GLES20.glUniform2f(GLES20.glGetUniformLocation(pMaskDown, "uEdge"), e0, e1)
+                        drawQuad(pMaskDown)
+                    } else {
+                        copy(fg.tex, a, false)
+                    }
+                    val k = 0.5f + blurAmount.coerceIn(0f, 1f) * 1.6f
+                    blur(a, bb, 1f * k, 0f); blur(bb, a, 0f, 1f * k)
+                    blur(a, bb, 2.5f * k, 0f); blur(bb, a, 0f, 2.5f * k)
+                    blur(a, bb, 4.5f * k, 0f); blur(bb, a, 0f, 4.5f * k)
+                    blur(a, bb, 7f * k, 0f); blur(bb, a, 0f, 7f * k)
                 }
             }
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
@@ -453,7 +560,7 @@ void main() {
     }
 
     private fun requestSegmentation(fg: Fbo) {
-        if (segBusy || frameCount % 2L != 0L) return
+        if (segBusy) return
         val s = seg ?: return
         val buf = segBuf ?: return
         val bmp = segBmp ?: return
@@ -479,6 +586,7 @@ void main() {
                         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
                         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
                         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, bytes)
+                        maskW = w; maskH = h
                         hasMask = true
                     }
                     segBusy = false
@@ -490,7 +598,7 @@ void main() {
     fun release() {
         released = true
         runSync {
-            listOf(base, smooth, blurA, blurB, seg).forEach { it?.release() }
+            listOf(base, smooth, blurA, blurB, seg, refA, refB).forEach { it?.release() }
             if (enc != EGL14.EGL_NO_SURFACE) egl.destroy(enc)
             if (prev != EGL14.EGL_NO_SURFACE) egl.destroy(prev)
             try { cameraSurface.release() } catch (_: Exception) {}

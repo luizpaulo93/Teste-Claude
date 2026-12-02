@@ -30,6 +30,8 @@ data class Layer(
     val cropT: Float = 0f,
     val cropR: Float = 0f,
     val cropB: Float = 0f,
+    /** Cantos arredondados: fração do menor lado (0 = reto, 0.5 = círculo/pílula). */
+    val corner: Float = 0f,
 ) {
     val hasCrop get() = cropL > 0f || cropT > 0f || cropR > 0f || cropB > 0f
 
@@ -53,6 +55,7 @@ data class Layer(
         .put("opacity", opacity.toDouble())
         .put("cropL", cropL.toDouble()).put("cropT", cropT.toDouble())
         .put("cropR", cropR.toDouble()).put("cropB", cropB.toDouble())
+        .put("corner", corner.toDouble())
 
     companion object {
         fun fromJson(o: JSONObject) = Layer(
@@ -77,6 +80,7 @@ data class Layer(
             cropT = o.optDouble("cropT", 0.0).toFloat(),
             cropR = o.optDouble("cropR", 0.0).toFloat(),
             cropB = o.optDouble("cropB", 0.0).toFloat(),
+            corner = o.optDouble("corner", if (o.optString("type").contains("CAMERA")) 0.08 else 0.0).toFloat(),
         )
     }
 }

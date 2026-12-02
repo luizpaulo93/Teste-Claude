@@ -113,7 +113,8 @@ class CameraSenderActivity : AppCompatActivity() {
     }
 
     private fun applyEffects() {
-        sender.setEffects(Prefs.camBg(this), Prefs.camBeauty(this), Prefs.camBright(this), Prefs.camMirror(this))
+        sender.setEffects(Prefs.camBg(this), Prefs.camBeauty(this), Prefs.camBright(this), Prefs.camMirror(this),
+            Prefs.camEdge(this), Prefs.camBlur(this))
     }
 
     private fun setDim(on: Boolean) {
@@ -203,6 +204,11 @@ class CameraSenderActivity : AppCompatActivity() {
         body.addView(toggle(listOf("Normal", "Desfocar", "Remover"), Prefs.camBg(this)) {
             Prefs.setCamBg(this, it); applyEffects()
         })
+
+        body.addView(title("Suavidade da borda do recorte"))
+        body.addView(slider(Prefs.camEdge(this)) { Prefs.setCamEdge(this, it); applyEffects() })
+        body.addView(title("Intensidade do desfoque"))
+        body.addView(slider(Prefs.camBlur(this)) { Prefs.setCamBlur(this, it); applyEffects() })
 
         body.addView(title("Suavizar pele"))
         body.addView(slider(Prefs.camBeauty(this)) { Prefs.setCamBeauty(this, it); applyEffects() })

@@ -105,6 +105,15 @@ class StudioService : Service() {
         return START_NOT_STICKY
     }
 
+    /** Fechou o app pela lista de recentes: encerra tudo (salva a gravação) e some a janelinha. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        floating.hide()
+        engine.stopStream()
+        engine.stopRecording()
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         engine.onDisplayChanged()

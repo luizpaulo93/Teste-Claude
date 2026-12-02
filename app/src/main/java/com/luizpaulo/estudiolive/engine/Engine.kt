@@ -272,6 +272,16 @@ class Engine(private val ctx: Context) {
         }
     }
 
+    /** Raio dos cantos em coordenadas da camada (x, y). */
+    private fun roundFor(l: Layer): Pair<Float, Float> {
+        if (l.corner <= 0f) return 0f to 0f
+        val wpx = l.w * canvasW
+        val hpx = l.h * canvasH
+        if (wpx <= 0f || hpx <= 0f) return 0f to 0f
+        val r = l.corner * min(wpx, hpx)
+        return r / wpx to r / hpx
+    }
+
     private fun drawSolo(l: Layer) {
         val s = sources[l.sourceKey]
         GLES20.glEnable(GLES20.GL_BLEND)
@@ -280,7 +290,8 @@ class Engine(private val ctx: Context) {
             renderer.solid(0f, 0f, 1f, 1f, 0.13f, 0.14f, 0.17f, 1f)
         } else {
             layerMatrix(l, s)
-            renderer.draw(s.isOes, s.texId, 0f, 0f, 1f, 1f, tmpM, s.texMatrix, s.pack, 1f, 1f, 1f, 1f)
+            val (rx, ry) = roundFor(l)
+            renderer.draw(s.isOes, s.texId, 0f, 0f, 1f, 1f, tmpM, s.texMatrix, s.pack, 1f, 1f, 1f, 1f, rx, ry)
         }
         GLES20.glDisable(GLES20.GL_BLEND)
     }
@@ -298,7 +309,8 @@ class Engine(private val ctx: Context) {
             }
             layerMatrix(l, s)
             val o = l.opacity
-            renderer.draw(s.isOes, s.texId, l.x, l.y, l.w, l.h, tmpM, s.texMatrix, s.pack, o, o, o, o)
+            val (rx, ry) = roundFor(l)
+            renderer.draw(s.isOes, s.texId, l.x, l.y, l.w, l.h, tmpM, s.texMatrix, s.pack, o, o, o, o, rx, ry)
         }
         if (selection) {
             val sel = layers.firstOrNull { it.id == selectedId && it.visible }

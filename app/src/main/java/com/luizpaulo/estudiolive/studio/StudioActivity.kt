@@ -677,6 +677,11 @@ class StudioActivity : AppCompatActivity() {
         act("Tela toda") { toggleFull(l) }
         act("Subir") { Studio.moveLayer(l.id, 1) }
         act("Descer") { Studio.moveLayer(l.id, -1) }
+        act("Cantos") {
+            val steps = listOf(0f, 0.08f, 0.18f, 0.5f)
+            val i = steps.indexOfFirst { kotlin.math.abs(it - l.corner) < 0.01f }
+            Studio.updateLayer(l.id) { it.copy(corner = steps[(i + 1) % steps.size]) }
+        }
         act("Girar") { Studio.updateLayer(l.id) { it.copy(rotation = (it.rotation + 90) % 360) } }
         act("Espelhar") { Studio.updateLayer(l.id) { it.copy(mirror = !it.mirror) } }
         act(if (l.fill) "Esticar" else "Recortar") { Studio.updateLayer(l.id) { it.copy(fill = !it.fill) } }
@@ -811,7 +816,7 @@ class StudioActivity : AppCompatActivity() {
                 Prefs.setLastHost(this, host)
                 if (existing == null) {
                     val r = defaultRect()
-                    Studio.addLayer(Layer(type = SourceType.REMOTE_CAMERA, name = "Celular", param = host, x = r[0], y = r[1], w = r[2], h = r[3]))
+                    Studio.addLayer(Layer(type = SourceType.REMOTE_CAMERA, name = "Celular", param = host, x = r[0], y = r[1], w = r[2], h = r[3], corner = 0.08f))
                 } else {
                     Studio.updateLayer(existing.id, sources = true) { it.copy(param = host) }
                 }
@@ -834,7 +839,7 @@ class StudioActivity : AppCompatActivity() {
         }
         MaterialAlertDialogBuilder(this).setTitle("Câmera do tablet").setItems(labels.toTypedArray()) { _, w ->
             val r = defaultRect()
-            Studio.addLayer(Layer(type = SourceType.LOCAL_CAMERA, name = "Câmera " + labels[w].substringBefore(" ("), param = ids[w], x = r[0], y = r[1], w = r[2], h = r[3]))
+            Studio.addLayer(Layer(type = SourceType.LOCAL_CAMERA, name = "Câmera " + labels[w].substringBefore(" ("), param = ids[w], x = r[0], y = r[1], w = r[2], h = r[3], corner = 0.08f))
         }.show()
     }
 

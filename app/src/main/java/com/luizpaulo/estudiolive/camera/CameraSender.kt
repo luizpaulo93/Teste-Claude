@@ -160,7 +160,9 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
         processor.setEncoder(enc.inputSurface, pack)
     }
 
-    fun setEffects(bg: Int, beauty: Float, bright: Float, mirror: Boolean) {
+    fun setEffects(bg: Int, beauty: Float, bright: Float, mirror: Boolean, edge: Float, blur: Float) {
+        processor.edge = edge
+        processor.blurAmount = blur
         val packChanged = (bg == CameraProcessor.BG_REMOVE) != (processor.bgMode == CameraProcessor.BG_REMOVE)
         processor.bgMode = bg
         processor.beauty = beauty

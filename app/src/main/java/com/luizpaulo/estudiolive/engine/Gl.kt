@@ -130,6 +130,7 @@ class Renderer {
         val uLayerM = GLES20.glGetUniformLocation(id, "uLayerM")
         val uST = GLES20.glGetUniformLocation(id, "uST")
         val uPack = GLES20.glGetUniformLocation(id, "uPack")
+        val uRound = GLES20.glGetUniformLocation(id, "uRound")
         val uTint = GLES20.glGetUniformLocation(id, "uTint")
         val uTex = GLES20.glGetUniformLocation(id, "uTex")
     }
@@ -146,7 +147,8 @@ class Renderer {
         draw(isOes, tex, x, y, w, h, ident, texM, 0, r, g, b, a)
 
     /** layerM: giro/corte/espelho da camada; stM: matriz da textura; pack: transparência empacotada (câmera sem fundo). */
-    fun draw(isOes: Boolean, tex: Int, x: Float, y: Float, w: Float, h: Float, layerM: FloatArray, stM: FloatArray, pack: Int, r: Float, g: Float, b: Float, a: Float) {
+    fun draw(isOes: Boolean, tex: Int, x: Float, y: Float, w: Float, h: Float, layerM: FloatArray, stM: FloatArray, pack: Int, r: Float, g: Float, b: Float, a: Float,
+             roundX: Float = 0f, roundY: Float = 0f) {
         val p = if (isOes) oes else tex2d
         GLES20.glUseProgram(p.id)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -156,6 +158,7 @@ class Renderer {
         GLES20.glUniformMatrix4fv(p.uLayerM, 1, false, layerM, 0)
         GLES20.glUniformMatrix4fv(p.uST, 1, false, stM, 0)
         GLES20.glUniform1f(p.uPack, pack.toFloat())
+        GLES20.glUniform3f(p.uRound, roundX.coerceAtMost(0.5f), roundY.coerceAtMost(0.5f), if (roundX > 0f && roundY > 0f) 1f else 0f)
         GLES20.glUniform4f(p.uTint, r, g, b, a)
         GLES20.glEnableVertexAttribArray(p.aPos)
         GLES20.glVertexAttribPointer(p.aPos, 2, GLES20.GL_FLOAT, false, 8, quad)
@@ -184,9 +187,15 @@ uniform mat4 uLayerM;
 uniform mat4 uST;
 uniform float uPack;
 uniform vec4 uTint;
+uniform vec3 uRound;
+float roundMask() {
+  if (uRound.z < 0.5) return 1.0;
+  vec2 d = max(abs(vUv - 0.5) - (0.5 - uRound.xy), 0.0) / uRound.xy;
+  return 1.0 - smoothstep(0.88, 1.0, length(d));
+}
 void main() {
   vec2 c = (uLayerM * vec4(vUv, 0.0, 1.0)).xy;
-  if (uPack < 0.5) { gl_FragColor = texture2D(uTex, (uST * vec4(c, 0.0, 1.0)).xy) * uTint; return; }
+  if (uPack < 0.5) { gl_FragColor = texture2D(uTex, (uST * vec4(c, 0.0, 1.0)).xy) * uTint * roundMask(); return; }
   c = clamp(c, 0.003, 0.997);
   vec2 cu; vec2 au;
   if (uPack < 1.5) { cu = vec2(c.x, 0.5 + 0.5 * c.y); au = vec2(c.x, 0.5 * c.y); }
@@ -194,7 +203,7 @@ void main() {
   vec3 col = texture2D(uTex, (uST * vec4(cu, 0.0, 1.0)).xy).rgb;
   float a = texture2D(uTex, (uST * vec4(au, 0.0, 1.0)).xy).r;
   a = clamp((a - 0.06) / 0.88, 0.0, 1.0);
-  gl_FragColor = vec4(col * a, a) * uTint;
+  gl_FragColor = vec4(col * a, a) * uTint * roundMask();
 }
 """
         const val FS_2D = """
@@ -205,7 +214,13 @@ uniform mat4 uLayerM;
 uniform mat4 uST;
 uniform float uPack;
 uniform vec4 uTint;
-void main() { gl_FragColor = texture2D(uTex, (uST * uLayerM * vec4(vUv, 0.0, 1.0)).xy) * uTint; }
+uniform vec3 uRound;
+float roundMask() {
+  if (uRound.z < 0.5) return 1.0;
+  vec2 d = max(abs(vUv - 0.5) - (0.5 - uRound.xy), 0.0) / uRound.xy;
+  return 1.0 - smoothstep(0.88, 1.0, length(d));
+}
+void main() { gl_FragColor = texture2D(uTex, (uST * uLayerM * vec4(vUv, 0.0, 1.0)).xy) * uTint * roundMask(); }
 """
     }
 }

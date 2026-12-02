@@ -149,12 +149,16 @@ class FloatingCamera(private val svc: StudioService) {
         })
         r.addView(sv, FrameLayout.LayoutParams(-1, -1))
 
-        // Moldura fina para enxergar a borda da janelinha
-        r.addView(View(svc).apply {
-            background = GradientDrawable().apply {
-                setStroke(dp(1), Color.parseColor("#66FFFFFF")); cornerRadius = dp(6).toFloat()
-            }
-        }, FrameLayout.LayoutParams(-1, -1))
+        // Botão de fechar sempre visível
+        r.addView(ImageButton(svc).apply {
+            setImageResource(R.drawable.ic_close)
+            imageTintList = ColorStateList.valueOf(Color.WHITE)
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.parseColor("#B3000000")) }
+            setPadding(dp(5), dp(5), dp(5), dp(5))
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Fechar"
+            setOnClickListener { hide() }
+        }, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(5), dp(5), 0) })
 
         badge = TextView(svc).apply {
             textSize = 10f
