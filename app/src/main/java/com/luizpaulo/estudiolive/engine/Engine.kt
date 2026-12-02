@@ -48,10 +48,10 @@ class Engine(private val ctx: Context) {
     @Volatile var canvasW = 1280; private set
     @Volatile var canvasH = 720; private set
 
-    private var preview: EGLSurface = EGL14.EGL_NO_SURFACE
-    private var previewSurface: Surface? = null
-    private var previewW = 0
-    private var previewH = 0
+    private class Preview(var surface: Surface?, var egl: EGLSurface, var w: Int, var h: Int)
+    private val previews = HashMap<String, Preview>()
+    /** Camada mostrada sozinha na janelinha flutuante (a webcam). Nulo = cena inteira. */
+    @Volatile var floatLayerId: String? = null
     private var encSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     @Volatile private var running = true
 
@@ -185,23 +185,27 @@ class Engine(private val ctx: Context) {
 
     // ---------- Prévia ----------
 
-    fun setPreview(surface: Surface?, w: Int, h: Int) {
+    fun setPreview(surface: Surface?, w: Int, h: Int) = setPreview(MAIN, surface, w, h)
+
+    /** key = MAIN (tela do app) ou FLOAT (janelinha flutuante). */
+    fun setPreview(key: String, surface: Surface?, w: Int, h: Int) {
         val latch = CountDownLatch(1)
         gl.post {
             try {
-                if (surface !== previewSurface) {
-                    if (preview != EGL14.EGL_NO_SURFACE) {
+                val p = previews[key]
+                if (p == null || surface !== p.surface) {
+                    if (p != null && p.egl != EGL14.EGL_NO_SURFACE) {
                         egl.makeCurrent(pbuffer)
-                        egl.destroy(preview)
-                        preview = EGL14.EGL_NO_SURFACE
+                        egl.destroy(p.egl)
                     }
-                    previewSurface = surface
-                    if (surface != null && surface.isValid) preview = egl.window(surface)
+                    previews.remove(key)
+                    if (surface != null && surface.isValid) previews[key] = Preview(surface, egl.window(surface), w, h)
+                } else {
+                    p.w = w; p.h = h
                 }
-                previewW = w; previewH = h
             } catch (e: Exception) {
                 Log.e(TAG, "preview", e)
-                preview = EGL14.EGL_NO_SURFACE
+                previews.remove(key)
             }
             latch.countDown()
         }
@@ -241,18 +245,44 @@ class Engine(private val ctx: Context) {
             egl.setTime(encSurface, now)
             egl.swap(encSurface)
         }
-        if (preview != EGL14.EGL_NO_SURFACE && previewW > 0 && previewH > 0) {
-            egl.makeCurrent(preview)
-            GLES20.glViewport(0, 0, previewW, previewH)
-            GLES20.glClearColor(0f, 0f, 0f, 1f)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            var vw = previewW
-            var vh = previewW * canvasH / canvasW
-            if (vh > previewH) { vh = previewH; vw = previewH * canvasW / canvasH }
-            GLES20.glViewport((previewW - vw) / 2, (previewH - vh) / 2, vw, vh)
-            drawScene(layers, showSelection, vw.toFloat(), vh.toFloat())
-            egl.swap(preview)
+        for ((key, p) in previews) {
+            if (p.w <= 0 || p.h <= 0) continue
+            try {
+                egl.makeCurrent(p.egl)
+                GLES20.glViewport(0, 0, p.w, p.h)
+                val solo = if (key == FLOAT) layers.firstOrNull { it.id == floatLayerId } else null
+                if (solo != null) {
+                    // Janelinha flutuante: só a webcam, com fundo transparente.
+                    GLES20.glClearColor(0f, 0f, 0f, 0f)
+                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                    drawSolo(solo)
+                } else {
+                    GLES20.glClearColor(0f, 0f, 0f, 1f)
+                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                    var vw = p.w
+                    var vh = p.w * canvasH / canvasW
+                    if (vh > p.h) { vh = p.h; vw = p.h * canvasW / canvasH }
+                    GLES20.glViewport((p.w - vw) / 2, (p.h - vh) / 2, vw, vh)
+                    drawScene(layers, key == MAIN && showSelection, vw.toFloat(), vh.toFloat())
+                }
+                egl.swap(p.egl)
+            } catch (e: Exception) {
+                Log.e(TAG, "preview $key", e)
+            }
         }
+    }
+
+    private fun drawSolo(l: Layer) {
+        val s = sources[l.sourceKey]
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        if (s == null || !s.ready) {
+            renderer.solid(0f, 0f, 1f, 1f, 0.13f, 0.14f, 0.17f, 1f)
+        } else {
+            layerMatrix(l, s)
+            renderer.draw(s.isOes, s.texId, 0f, 0f, 1f, 1f, tmpM, s.texMatrix, s.pack, 1f, 1f, 1f, 1f)
+        }
+        GLES20.glDisable(GLES20.GL_BLEND)
     }
 
     private fun drawScene(layers: List<Layer>, selection: Boolean, vpW: Float, vpH: Float) {
@@ -469,7 +499,8 @@ class Engine(private val ctx: Context) {
             sources.clear()
             try { virtualDisplay?.release() } catch (_: Exception) {}
             virtualDisplay = null
-            if (preview != EGL14.EGL_NO_SURFACE) egl.destroy(preview)
+            for (p in previews.values) egl.destroy(p.egl)
+            previews.clear()
             egl.destroy(pbuffer)
             egl.release()
             latch.countDown()
@@ -482,6 +513,8 @@ class Engine(private val ctx: Context) {
 
     companion object {
         const val FPS = 30
+        const val MAIN = "main"
+        const val FLOAT = "float"
 
         /** Posições das 8 alças: TL, T, TR, R, BR, B, BL, L. */
         fun handlePoints(l: Layer): List<Pair<Float, Float>> {

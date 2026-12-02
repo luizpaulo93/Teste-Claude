@@ -26,6 +26,8 @@ import com.luizpaulo.estudiolive.engine.Engine
 class StudioService : Service() {
     lateinit var engine: Engine
         private set
+    lateinit var floating: FloatingCamera
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -36,6 +38,7 @@ class StudioService : Service() {
         startFg(false)
         Studio.init(this)
         engine = Engine(this)
+        floating = FloatingCamera(this)
         instance = this
         Studio.engine = engine
     }
@@ -105,9 +108,11 @@ class StudioService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         engine.onDisplayChanged()
+        floating.onDisplayChanged()
     }
 
     override fun onDestroy() {
+        floating.hide()
         instance = null
         Studio.engine = null
         engine.release()

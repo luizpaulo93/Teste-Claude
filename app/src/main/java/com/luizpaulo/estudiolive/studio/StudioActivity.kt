@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.drawable.Icon
 import android.content.res.Configuration
+import android.provider.Settings
 import android.util.Rational
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -143,7 +144,10 @@ class StudioActivity : AppCompatActivity() {
         findViewById<View>(R.id.btnAudio).setOnClickListener { showAudio() }
         findViewById<View>(R.id.btnSettings).setOnClickListener { showSettings() }
         findViewById<View>(R.id.btnClean).setOnClickListener { setClean(true) }
-        findViewById<View>(R.id.btnPip).setOnClickListener { enterPip() }
+        findViewById<View>(R.id.btnPip).setOnClickListener {
+            if (Settings.canDrawOverlays(this)) moveTaskToBack(true)
+            else askOverlay(force = true)
+        }
         btnRec.setOnClickListener { toggleRec() }
         btnLive.setOnClickListener { toggleLive() }
 
@@ -164,6 +168,27 @@ class StudioActivity : AppCompatActivity() {
         ContextCompat.registerReceiver(this, pipReceiver, IntentFilter(ACTION_PIP), ContextCompat.RECEIVER_NOT_EXPORTED)
         ContextCompat.startForegroundService(this, Intent(this, StudioService::class.java))
         waitEngine()
+        askOverlay(force = false)
+    }
+
+    /** Pede a permissão "Sobrepor a outros apps" para a webcam flutuante. */
+    private fun askOverlay(force: Boolean) {
+        if (Settings.canDrawOverlays(this)) return
+        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
+        if (!force && prefs.getBoolean("askedOverlay", false)) return
+        prefs.edit().putBoolean("askedOverlay", true).apply()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Webcam flutuante")
+            .setMessage("Ao sair do app, a sua câmera fica numa janelinha por cima dos outros apps. Onde você colocar a janelinha e o tamanho dela é onde a câmera aparece na gravação.\n\nPara isso, permita \"Sobrepor a outros apps\" (ou \"Exibir sobre outros apps\").")
+            .setPositiveButton("Permitir") { _, _ ->
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                } catch (_: Exception) {
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+                }
+            }
+            .setNegativeButton(if (force) "Usar janela simples" else "Agora não") { _, _ -> if (force) enterPip() }
+            .show()
     }
 
     override fun onDestroy() {
@@ -181,12 +206,18 @@ class StudioActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        StudioService.instance?.floating?.hide()
+        pipState = null
         Studio.addListener(listener)
         ui.post(poll)
         refresh()
     }
 
     override fun onStop() {
+        // Saiu do app com o estúdio aberto: aparece a webcam flutuante.
+        if (!isChangingConfigurations && !isFinishing && !inPip && Settings.canDrawOverlays(this)) {
+            StudioService.instance?.floating?.show()
+        }
         Studio.removeListener(listener)
         ui.removeCallbacks(poll)
         super.onStop()
@@ -513,7 +544,7 @@ class StudioActivity : AppCompatActivity() {
             pipAction(11, "live", if (live) R.drawable.ic_live_stop else R.drawable.ic_live, if (live) "Encerrar transmissão" else "Transmitir"),
         ))
         if (Build.VERSION.SDK_INT >= 31) {
-            b.setAutoEnterEnabled(engine?.isEncoding == true)
+            b.setAutoEnterEnabled(!Settings.canDrawOverlays(this))
             b.setSeamlessResizeEnabled(false)
         }
         return b.build()
@@ -543,7 +574,7 @@ class StudioActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (Build.VERSION.SDK_INT < 31 && engine?.isEncoding == true) enterPip()
+        if (Build.VERSION.SDK_INT < 31 && !Settings.canDrawOverlays(this)) enterPip()
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
