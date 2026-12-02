@@ -66,6 +66,7 @@ import com.luizpaulo.estudiolive.engine.Engine
 import com.luizpaulo.estudiolive.engine.RemoteStatus
 import com.luizpaulo.estudiolive.model.Layer
 import com.luizpaulo.estudiolive.model.SourceType
+import com.luizpaulo.estudiolive.model.isDynamicText
 import com.luizpaulo.estudiolive.net.PhoneFinder
 import com.luizpaulo.estudiolive.util.ImageLoader
 import com.luizpaulo.estudiolive.util.Mics
@@ -762,134 +763,95 @@ class StudioActivity : AppCompatActivity() {
         else -> l.name
     }
 
+    /**
+     * Ações da camada selecionada: uma linha só com o essencial.
+     * O resto fica em "Mais" (posição, ordem, giro, efeitos).
+     * Mover e redimensionar continuam direto na prévia (arrastar / alças / pinça).
+     */
     private fun layerActions(l: Layer): View {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(6), dp(4), 0) }
-        fun section(title: String, items: List<Pair<String, () -> Any?>>) {
-            if (items.isEmpty()) return
-            box.addView(TextView(this).apply {
-                text = title.uppercase(); textSize = 11f; letterSpacing = 0.08f
-                setTextColor(Color.parseColor("#8A8D96")); setPadding(dp(4), dp(8), 0, dp(4))
-            })
-            val g = android.widget.GridLayout(this).apply { columnCount = 4 }
-            for ((t, f) in items) {
-                val on = t.endsWith("✓")
-                g.addView(miniBtn(t, on) { f() }, android.widget.GridLayout.LayoutParams(
-                    android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED),
-                    android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f)
-                ).apply { width = 0; height = dp(36); setMargins(0, 0, dp(6), dp(6)) })
-            }
-            box.addView(g)
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(2), dp(8), dp(2), dp(2)) }
+        fun add(t: String, on: Boolean = false, f: (View) -> Unit) {
+            lateinit var v: View
+            v = miniBtn(t, on) { f(v) }
+            row.addView(v, LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(6) })
         }
 
-        // Específicos do tipo
-        val own = ArrayList<Pair<String, () -> Any?>>()
-        when (l.type) {
-            SourceType.TIMER -> own += "Editar" to { timerDialog(l, l.temp) }
-            SourceType.LOWER_THIRD -> own += "Editar" to { lowerThirdDialog(l) }
-            SourceType.CAPTIONS -> own += "Estilo" to { captionsDialog(l) }
-            SourceType.VIDEO -> own += "Vídeo" to { videoDialog(l) }
-            SourceType.TEXT -> own += "Editar" to { textDialog(l) }
-            SourceType.COLOR -> own += "Cor" to {
+        val edit: (() -> Unit)? = when (l.type) {
+            SourceType.TIMER -> { { timerDialog(l, l.temp) } }
+            SourceType.LOWER_THIRD -> { { lowerThirdDialog(l) } }
+            SourceType.CAPTIONS -> { { captionsDialog(l) } }
+            SourceType.VIDEO -> { { videoDialog(l) } }
+            SourceType.TEXT -> { { textDialog(l) } }
+            SourceType.REMOTE_CAMERA -> { { remoteDialog(l) } }
+            SourceType.COLOR -> { {
                 pickColor("Cor de fundo", l.color) { c -> Prefs.setLastColor(this, c); Studio.updateLayer(l.id, sources = true) { it.copy(color = c, name = "Fundo ${hex(c)}") } }
-            }
-            SourceType.REMOTE_CAMERA -> own += "IP" to { remoteDialog(l) }
-            else -> {}
+            } }
+            else -> null
         }
-        // Chroma key é por camada: só a camada escolhida é afetada.
+        if (edit != null) add("Editar") { edit() }
+        if (!l.type.isDynamicText) add("Cortar", cropMode) {
+            cropMode = !cropMode
+            if (cropMode) toast("Arraste as alças amarelas para cortar")
+            fillSources()
+        }
+        add("Frente") { Studio.moveLayerTo(l.id, top = true) }
+        add("Mais") { moreMenu(l, it) }
+        add("Remover") { Studio.removeLayer(l.id) }
+        return row
+    }
+
+    private fun moreMenu(l: Layer, anchor: View) {
+        val items = ArrayList<Pair<String, () -> Any?>>()
+        items += "Próximo canto" to { nextCorner(l) }
+        items += "Tela toda" to { toggleFull(l) }
+        items += "Ajustar proporção" to { fitAspect(l) }
+        if (l.hasCrop) items += "Tirar corte" to { resetCrop(l) }
+        items += (if (l.fill) "Esticar para caber" else "Preencher (recortar)") to { Studio.updateLayer(l.id) { it.copy(fill = !it.fill) } }
+        items += "Para trás" to { Studio.moveLayerTo(l.id, top = false) }
+        items += "Subir uma camada" to { Studio.moveLayer(l.id, 1) }
+        items += "Descer uma camada" to { Studio.moveLayer(l.id, -1) }
+        items += "Girar 90°" to { Studio.updateLayer(l.id) { it.copy(rotation = (it.rotation + 90) % 360) } }
+        items += (if (l.mirror) "Desespelhar" else "Espelhar") to { Studio.updateLayer(l.id) { it.copy(mirror = !it.mirror) } }
+        items += "Cantos arredondados" to {
+            val steps = listOf(0f, 0.08f, 0.18f, 0.5f)
+            val i = steps.indexOfFirst { kotlin.math.abs(it - l.corner) < 0.01f }
+            Studio.updateLayer(l.id) { it.copy(corner = steps[(i + 1) % steps.size]) }
+        }
+        items += "Opacidade e desfoque" to { looksDialog(l) }
         if (l.type == SourceType.VIDEO || l.type == SourceType.IMAGE || l.type == SourceType.SCREEN ||
             l.type == SourceType.LOCAL_CAMERA || l.type == SourceType.REMOTE_CAMERA)
-            own += (if (l.chroma) "Chroma ✓" else "Chroma") to { chromaDialog(l) }
-        own += "Aparição" to { appearDialog(l) }
-        section("Elemento", own)
+            items += (if (l.chroma) "Chroma key ✓" else "Chroma key") to { chromaDialog(l) }
+        items += "Aparição" to { appearDialog(l) }
+        val pm = android.widget.PopupMenu(this, anchor)
+        items.forEachIndexed { i, it -> pm.menu.add(0, i, i, it.first) }
+        pm.setOnMenuItemClickListener { mi -> items[mi.itemId].second(); true }
+        pm.show()
+    }
 
-        section("Posição", listOfNotNull(
-            "Menor" to { resize(l, 0.85f) },
-            "Maior" to { resize(l, 1.15f) },
-            "Canto" to { nextCorner(l) },
-            "Tela toda" to { toggleFull(l) },
-            (if (cropMode) "Corte ✓" else "Cortar") to {
-                cropMode = !cropMode
-                if (cropMode) toast("Arraste as alças amarelas para cortar")
-                fillSources()
-            },
-            if (l.hasCrop) ("Sem corte" to { resetCrop(l) }) else null,
-            "Proporção" to { fitAspect(l) },
-            (if (l.fill) "Esticar" else "Recortar") to { Studio.updateLayer(l.id) { it.copy(fill = !it.fill) } },
-        ))
-
-        section("Camada", listOf(
-            "Frente" to { Studio.moveLayerTo(l.id, top = true) },
-            "Trás" to { Studio.moveLayerTo(l.id, top = false) },
-            "Subir" to { Studio.moveLayer(l.id, 1) },
-            "Descer" to { Studio.moveLayer(l.id, -1) },
-            "Girar" to { Studio.updateLayer(l.id) { it.copy(rotation = (it.rotation + 90) % 360) } },
-            (if (l.mirror) "Espelho ✓" else "Espelhar") to { Studio.updateLayer(l.id) { it.copy(mirror = !it.mirror) } },
-            "Cantos" to {
-                val steps = listOf(0f, 0.08f, 0.18f, 0.5f)
-                val i = steps.indexOfFirst { kotlin.math.abs(it - l.corner) < 0.01f }
-                Studio.updateLayer(l.id) { it.copy(corner = steps[(i + 1) % steps.size]) }
-            },
-            "Remover" to { Studio.removeLayer(l.id) },
-        ))
-        val op = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, 0, dp(4)) }
-        op.addView(TextView(this).apply { text = "Opacidade"; setTextColor(Color.parseColor("#9A9DA6")); textSize = 13f })
-        op.addView(SeekBar(this).apply {
-            max = 100; progress = (l.opacity * 100).toInt()
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar, p: Int, u: Boolean) {
-                    if (u) Studio.updateLayer(l.id, save = false, notify = false) { it.copy(opacity = (p / 100f).coerceAtLeast(0.05f)) }
-                }
-                override fun onStartTrackingTouch(s: SeekBar) {}
-                override fun onStopTrackingTouch(s: SeekBar) { Studio.save() }
-            })
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        box.addView(op)
-
-        // Desfoque / foco da camada
-        val bl = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, 0, dp(4)) }
-        bl.addView(TextView(this).apply { text = "Desfoque"; setTextColor(Color.parseColor("#9A9DA6")); textSize = 13f })
-        bl.addView(SeekBar(this).apply {
-            max = 100; progress = (l.blur * 100).toInt()
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar, p: Int, u: Boolean) {
-                    if (u) Studio.updateLayer(l.id, save = false, notify = false) { it.copy(blur = p / 100f) }
-                }
-                override fun onStartTrackingTouch(s: SeekBar) {}
-                override fun onStopTrackingTouch(s: SeekBar) { Studio.save() }
-            })
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        box.addView(bl)
-
-        // Ajuste fino: setas movem pouco a pouco; controle de tamanho mantém a proporção.
-        val fine = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), 0, 0, dp(4)) }
-        fun nudge(sym: String, dx: Float, dy: Float) {
-            fine.addView(MaterialButton(this, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
-                text = sym; textSize = 16f; minWidth = 0; minimumWidth = 0; setPadding(dp(12), 0, dp(12), 0)
-                setOnClickListener { Studio.updateLayer(l.id, notify = false) { it.copy(x = it.x + dx, y = it.y + dy) } }
+    /** Opacidade, desfoque e tamanho fino, ao vivo. */
+    private fun looksDialog(l: Layer) {
+        val box = vbox()
+        fun slider(title: String, value: Float, set: (Layer, Float) -> Layer) {
+            box.addView(label(title))
+            box.addView(SeekBar(this).apply {
+                max = 100; progress = (value * 100).toInt().coerceIn(0, 100)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar, p: Int, u: Boolean) {
+                        if (u) Studio.updateLayer(l.id, save = false, notify = false) { set(it, p / 100f) }
+                    }
+                    override fun onStartTrackingTouch(sb: SeekBar) {}
+                    override fun onStopTrackingTouch(sb: SeekBar) {}
+                })
             })
         }
-        val step = 0.0025f
-        nudge("◀", -step, 0f); nudge("▲", 0f, -step); nudge("▼", 0f, step); nudge("▶", step, 0f)
-        fine.addView(TextView(this).apply { text = "Tamanho"; setTextColor(Color.parseColor("#9A9DA6")); textSize = 13f; setPadding(dp(8), 0, 0, 0) })
-        fine.addView(SeekBar(this).apply {
-            max = 200; progress = (l.w * 200).toInt().coerceIn(4, 200)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar, p: Int, u: Boolean) {
-                    if (!u) return
-                    Studio.updateLayer(l.id, save = false, notify = false) {
-                        val nw = (p / 200f).coerceAtLeast(0.02f)
-                        val nh = nw * it.h / it.w
-                        val cx = it.x + it.w / 2
-                        val cy = it.y + it.h / 2
-                        it.copy(x = cx - nw / 2, y = cy - nh / 2, w = nw, h = nh)
-                    }
-                }
-                override fun onStartTrackingTouch(s: SeekBar) {}
-                override fun onStopTrackingTouch(s: SeekBar) { Studio.save() }
-            })
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        box.addView(fine)
-        return box
+        slider("Opacidade", l.opacity) { it, v -> it.copy(opacity = v.coerceAtLeast(0.05f)) }
+        slider("Desfoque", l.blur) { it, v -> it.copy(blur = v) }
+        slider("Tamanho", l.w) { it, v ->
+            val nw = v.coerceAtLeast(0.02f)
+            val nh = nw * it.h / it.w
+            it.copy(x = it.x + it.w / 2 - nw / 2, y = it.y + it.h / 2 - nh / 2, w = nw, h = nh)
+        }
+        dialog("Ajustes de ${l.name}", box) { Studio.save() }
     }
 
     private fun resize(l: Layer, f: Float) {
