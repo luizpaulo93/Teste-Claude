@@ -64,6 +64,8 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
                 while (running) {
                     val s = ss.accept()
                     s.tcpNoDelay = true
+                    try { s.trafficClass = 0xB8 } catch (_: Exception) {} // prioridade de vídeo no Wi‑Fi (WMM)
+                    try { s.sendBufferSize = 1 shl 20 } catch (_: Exception) {}
                     client?.close()
                     val c = ClientConn(s) { encoder?.requestKeyFrame() }
                     client = c
@@ -91,6 +93,26 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
     }
 
     private var lastRestartNs = 0L
+    private var targetBps = 5_000_000
+    private var calmChecks = 0
+
+    /**
+     * Taxa adaptativa: se a rede apertar (fila crescendo), baixa a qualidade por alguns
+     * segundos em vez de travar a imagem; quando a rede folga, sobe de volta aos poucos.
+     */
+    fun adaptBitrate() {
+        val enc = encoder ?: return
+        val q = client?.queued ?: return
+        val cur = enc.bitrate
+        when {
+            q > 8 -> { enc.setBitrate((cur * 0.7).toInt().coerceAtLeast(targetBps / 5)); calmChecks = 0 }
+            q <= 1 -> {
+                calmChecks++
+                if (calmChecks >= 4 && cur < targetBps) enc.setBitrate((cur * 1.15).toInt().coerceAtMost(targetBps))
+            }
+            else -> calmChecks = 0
+        }
+    }
 
     /** A câmera já está aberta com estes ajustes? (ao voltar para o app, não reinicia) */
     fun isRunning(id: String, quality: Int, vertical: Boolean) =
@@ -174,11 +196,12 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
             .put("rot", 0).put("pack", pack).toString()
         client?.send(Proto.INFO, 0, info.toByteArray())
         val kbps = when {
-            packed -> 7000
+            packed -> 6000
             out.width >= 1920 || out.height >= 1920 -> 9000
             else -> 5000
         }
-        val enc = VideoEncoder(fw, fh, kbps * 1000, 30, 1,
+        targetBps = kbps * 1000
+        val enc = VideoEncoder(fw, fh, kbps * 1000, 30, 2,
             onFormat = { f ->
                 val c = Flv.csd(f)
                 csd = c

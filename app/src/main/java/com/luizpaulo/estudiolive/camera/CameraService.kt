@@ -73,9 +73,12 @@ class CameraService : Service() {
 
         // Vigia: se a câmera parar de mandar imagem, reabre sozinha.
         thread(name = "cam-watchdog") {
+            var tick = 0
             while (running) {
-                try { Thread.sleep(1000) } catch (_: InterruptedException) {}
-                if (running) sender.watchdog()
+                try { Thread.sleep(500) } catch (_: InterruptedException) {}
+                if (!running) break
+                sender.adaptBitrate()
+                if (++tick % 2 == 0) sender.watchdog()
             }
         }
     }

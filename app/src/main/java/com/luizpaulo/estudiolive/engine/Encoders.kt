@@ -72,6 +72,11 @@ class VideoEncoder(
             // (gasta pouco quando a tela está parada e mais quando há movimento).
             val mode = if (cbr) MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR else MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
             if (enc.isBitrateModeSupported(mode)) f.setInteger(MediaFormat.KEY_BITRATE_MODE, mode)
+            // Gravação: esforço máximo de compressão (arquivo menor com a mesma qualidade)
+            if (profile) {
+                val cr = enc.complexityRange
+                if (cr != null && cr.upper > cr.lower) f.setInteger(MediaFormat.KEY_COMPLEXITY, cr.upper)
+            }
             if (profile && mime == MIME) {
                 val high = caps.profileLevels.filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh }.maxByOrNull { it.level }
                 if (high != null) {
@@ -89,6 +94,7 @@ class VideoEncoder(
         try {
             codec.configure(format(width, height, bitrate, fps, iFrameSeconds, cbr, rec), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (e: Exception) {
+            // Alguns aparelhos recusam perfil/complexidade: tenta de novo sem eles.
             // Alguns aparelhos recusam o perfil "High": tenta de novo sem ele.
             codec.reset()
             setCallbackAgain()
@@ -96,6 +102,19 @@ class VideoEncoder(
         }
         inputSurface = codec.createInputSurface()
         codec.start()
+    }
+
+    @Volatile var bitrate = bitrate
+        private set
+
+    /** Muda a taxa de dados sem reiniciar o codificador. */
+    fun setBitrate(bps: Int) {
+        if (released || bps == bitrate) return
+        try {
+            codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps) })
+            bitrate = bps
+        } catch (_: Exception) {
+        }
     }
 
     fun requestKeyFrame() {
@@ -146,7 +165,7 @@ class AudioEncoder(
     init {
         val f = MediaFormat.createAudioFormat(MIME, SAMPLE_RATE, 2)
         f.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-        f.setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+        f.setInteger(MediaFormat.KEY_BIT_RATE, 96_000) // voz com ótima qualidade, arquivo menor
         f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
         codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         codec.start()

@@ -477,25 +477,66 @@ class Engine(private val ctx: Context) {
     }
 
     private fun dispatch(s: Sample) {
+        if (recorder != null) {
+            val b = recBudget
+            if (b != null && (!s.video || s.rec)) b.onSample(s.data.size, s.ptsUs)
+        }
         for (k in sinks) {
             try { k.onSample(s) } catch (e: Exception) { Log.e(TAG, "sink", e) }
         }
     }
 
+    /**
+     * Orçamento de tamanho da gravação: MB por minuto conforme a opção escolhida.
+     * Leve ≈ 60 MB / 10 min · Equilibrado ≈ 100 MB / 10 min · Máxima ≈ 200 MB / 10 min.
+     */
+    private fun recBudgetBytesPerSec(): Double {
+        val mbPerMin = doubleArrayOf(6.0, 10.0, 20.0)[Prefs.recQuality(ctx).coerceIn(0, 2)]
+        return mbPerMin * 1_000_000.0 / 60.0
+    }
+
+    /**
+     * Controle de orçamento: tela parada gasta quase nada e a "sobra" fica guardada para
+     * os momentos de movimento; se passar do orçamento, a taxa baixa até voltar à meta.
+     */
+    private inner class RecBudget(private val enc: VideoEncoder, private val bytesPerSec: Double) {
+        private val videoBps = ((bytesPerSec - 12_000.0) * 8).coerceAtLeast(300_000.0) // desconta o áudio (96 kbps)
+        private var startUs = -1L
+        private var lastCheckUs = 0L
+        @Volatile var totalBytes = 0L
+            private set
+
+        fun onSample(size: Int, ptsUs: Long) {
+            if (startUs < 0) { startUs = ptsUs; lastCheckUs = ptsUs }
+            totalBytes += size
+            if (ptsUs - lastCheckUs < 2_000_000L) return
+            lastCheckUs = ptsUs
+            val elapsed = (ptsUs - startUs) / 1_000_000.0
+            val allowed = bytesPerSec * elapsed + bytesPerSec * 10 // 10 s de folga no começo
+            val bank = allowed - totalBytes
+            val k = (bank / (bytesPerSec * 30)).coerceIn(-0.75, 1.0) // até 2x com sobra; até 25% se estourar
+            val target = (videoBps * (1.0 + k)).toInt().coerceIn(250_000, (videoBps * 2.2).toInt())
+            if (kotlin.math.abs(target - enc.bitrate) > enc.bitrate / 10) enc.setBitrate(target)
+        }
+    }
+
+    @Volatile private var recBudget: RecBudget? = null
+    val recBytes get() = recBudget?.totalBytes ?: 0L
+
     /** Codificador da gravação: HEVC de hardware se houver, senão H.264 (perfil High). */
     private fun createRecEncoder(): VOut {
-        val level = Prefs.recQuality(ctx).coerceIn(0, 2)
-        val mult = floatArrayOf(0.6f, 1f, 1.8f)[level]
+        val budget = recBudgetBytesPerSec()
+        val startBps = ((budget - 12_000.0) * 8).toInt().coerceAtLeast(300_000)
         val wanted = Prefs.recRes(ctx)
         for (h in listOf(wanted, 1080, 720).filter { it <= wanted }.distinct()) {
             val w = h * 16 / 9
-            val hevcKbps = when { h >= 1440 -> 7000; h >= 1080 -> 4500; else -> 2500 }
             val hevc = VideoEncoder.hardwareEncoder(VideoEncoder.HEVC, w, h)
             if (hevc != null) {
                 try {
-                    val enc = VideoEncoder(w, h, (hevcKbps * mult * 1000).toInt(), FPS, 3,
+                    val enc = VideoEncoder(w, h, startBps, FPS, 6,
                         onFormat = { recFormat = it }, onSample = { dispatch(it) },
                         mime = VideoEncoder.HEVC, cbr = false, codecName = hevc, rec = true)
+                    recBudget = RecBudget(enc, budget)
                     return VOut(enc, w, h, "HEVC ${h}p")
                 } catch (e: Exception) {
                     Log.e(TAG, "hevc", e)
@@ -503,9 +544,10 @@ class Engine(private val ctx: Context) {
             }
             val avc = VideoEncoder.hardwareEncoder(VideoEncoder.MIME, w, h) ?: if (h <= 1080) null else continue
             try {
-                val enc = VideoEncoder(w, h, (hevcKbps * 1.6f * mult * 1000).toInt(), FPS, 3,
+                val enc = VideoEncoder(w, h, startBps, FPS, 6,
                     onFormat = { recFormat = it }, onSample = { dispatch(it) },
                     mime = VideoEncoder.MIME, cbr = false, codecName = avc, rec = true)
+                recBudget = RecBudget(enc, budget)
                 return VOut(enc, w, h, "H.264 ${h}p")
             } catch (e: Exception) {
                 Log.e(TAG, "avc", e)
@@ -567,6 +609,7 @@ class Engine(private val ctx: Context) {
         recorder = null
         sinks.remove(m)
         recOut?.let { recOut = null; detach(it) }
+        recBudget = null
         recFormat = null
         m.close()
         releaseAudioIfIdle()

@@ -251,6 +251,8 @@ void main() {
     /** Avisado quando o atraso muda (ms), para sincronizar o áudio no tablet. */
     var onDelay: ((Int) -> Unit)? = null
     private var lastReportedDelayMs = -1
+    /** Atraso desejado; o atraso real anda até ele aos poucos (sem pausar a imagem). */
+    private var targetDelayNs = 0L
 
     // ---------- Estado da GPU ----------
     private var outW = 1280
@@ -393,6 +395,7 @@ void main() {
         latencyEma = 0.0
         intervalEma = 0.0
         lastArrival = 0L
+        targetDelayNs = 0L
         setDelay(0L)
     }
 
@@ -539,7 +542,7 @@ void main() {
             val mode = bgMode
             if (mode == BG_NONE) {
                 if (delayNs != 0L || lastOut >= 0) resetSync()
-                output(fg.tex, null, BG_NONE)
+                output(fg.tex, null, BG_NONE, now)
                 return
             }
 
@@ -551,6 +554,10 @@ void main() {
             ringTs[slot] = now
             ringIdx[slot] = idx
             requestSegmentation(ring[slot], idx, now)
+
+            // Atraso anda no máximo 1,5 ms por quadro (imperceptível) até a meta
+            val diff = targetDelayNs - delayNs
+            if (delayNs != 0L && abs(diff) > 2_000_000L) setDelay(delayNs + diff.coerceIn(-1_500_000L, 1_500_000L))
 
             // 4) escolhe o quadro a enviar: o mais novo que já passou do atraso
             val target = now - delayNs
@@ -588,7 +595,7 @@ void main() {
                 blur(a, bb, 4.5f * s, 0f); blur(bb, a, 0f, 4.5f * s)
                 blur(a, bb, 7f * s, 0f); blur(bb, a, 0f, 7f * s)
             }
-            output(frame.tex, mask, mode)
+            output(frame.tex, mask, mode, ringTs[best] + delayNs)
         } catch (e: Exception) {
             Log.e(TAG, "frame", e)
         }
@@ -630,7 +637,10 @@ void main() {
     }
 
     /** Envia ao codificador (vídeo para o estúdio) e à prévia do celular. */
-    private fun output(fg: Int, mask: Fbo?, mode: Int) {
+    private var lastPts = 0L
+
+    /** ptsNs: horário do quadro (captura + atraso fixo) — o tablet usa para exibir no ritmo certo. */
+    private fun output(fg: Int, mask: Fbo?, mode: Int, ptsNs: Long) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         if (enc != EGL14.EGL_NO_SURFACE) {
             egl.makeCurrent(enc)
@@ -648,7 +658,9 @@ void main() {
                     composite(fg, mask, if (mode == BG_BLUR) 1 else 0)
                 }
             }
-            egl.setTime(enc, System.nanoTime())
+            val pts = if (ptsNs > lastPts) ptsNs else lastPts + 1_000_000L
+            lastPts = pts
+            egl.setTime(enc, pts)
             egl.swap(enc)
         }
         if (prev != EGL14.EGL_NO_SURFACE && prevW > 0 && prevH > 0) {
@@ -708,7 +720,9 @@ void main() {
                     lastArrival = now
                     val maxDelay = (ring.size - 2) * 33_000_000L
                     val target = (latencyEma + intervalEma * 0.6 + 10_000_000.0).toLong().coerceIn(0L, maxDelay)
-                    setDelay(if (delayNs == 0L) target else (delayNs + (target - delayNs) / 5))
+                    // Só muda a meta se a diferença for relevante (evita oscilar)
+                    if (delayNs == 0L) { targetDelayNs = target; setDelay(target) }
+                    else if (abs(target - targetDelayNs) > 12_000_000L) targetDelayNs = target
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "mask", e)

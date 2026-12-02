@@ -183,7 +183,7 @@ class Mp4Output(private val ctx: Context, private val engine: Engine) : MediaSin
         }
     }
 
-    fun statusText() = "REC  ${formatTime(SystemClock.elapsedRealtime() - since)}  ·  ${engine.recLabel}"
+    fun statusText() = "REC  ${formatTime(SystemClock.elapsedRealtime() - since)}  ·  ${engine.recLabel}  ·  ${engine.recBytes / 1_000_000} MB"
 
     @Synchronized
     fun close() {

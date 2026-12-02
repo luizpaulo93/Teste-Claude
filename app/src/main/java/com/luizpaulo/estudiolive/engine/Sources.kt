@@ -239,6 +239,7 @@ class RemoteCameraSource(private val host: String) : OesSource("remote:$host") {
             try {
                 val s = Socket()
                 socket = s
+                try { s.trafficClass = 0xB8 } catch (_: Exception) {}
                 s.connect(InetSocketAddress(host, Proto.PORT), 4000)
                 s.tcpNoDelay = true
                 s.soTimeout = 5000 // se o celular sumir, reconecta
@@ -290,6 +291,7 @@ class RemoteCameraSource(private val host: String) : OesSource("remote:$host") {
                 d.start()
                 decoder = d
                 waitKey = true
+                startOutput(d)
             }
             Proto.VIDEO, Proto.VIDEO_KEY -> {
                 val d = decoder ?: return
@@ -306,12 +308,6 @@ class RemoteCameraSource(private val host: String) : OesSource("remote:$host") {
                     b.put(data)
                     d.queueInputBuffer(idx, 0, data.size, pts, 0)
                 }
-                val info = MediaCodec.BufferInfo()
-                while (true) {
-                    val o = d.dequeueOutputBuffer(info, 0)
-                    if (o >= 0) d.releaseOutputBuffer(o, true)
-                    else if (o == MediaCodec.INFO_TRY_AGAIN_LATER) break
-                }
             }
             Proto.AUDIO -> RemoteAudioHub.push(host, data)
             Proto.DELAY -> if (data.size >= 4) RemoteStatus.delayMs[host] = java.nio.ByteBuffer.wrap(data).int
@@ -326,9 +322,52 @@ class RemoteCameraSource(private val host: String) : OesSource("remote:$host") {
         try { out?.write('K'.code); out?.flush() } catch (_: Exception) {}
     }
 
+    @Volatile private var outRunning = false
+    private var outThread: Thread? = null
+
+    /**
+     * Buffer de estabilização (jitter buffer): guarda ~70 ms de vídeo e mostra cada quadro
+     * no tempo em que foi capturado. Pequenos atrasos do Wi‑Fi deixam de virar engasgos.
+     * Se a rede piorar, o buffer cresce sozinho; quando melhora, volta a encolher.
+     */
+    private fun startOutput(d: MediaCodec) {
+        outRunning = true
+        outThread = Thread({
+            val info = MediaCodec.BufferInfo()
+            val pend = ArrayDeque<LongArray>() // [índice, horário de captura em ns]
+            var offset = Long.MIN_VALUE
+            val jitter = 70_000_000L
+            while (outRunning) {
+                try {
+                    val o = d.dequeueOutputBuffer(info, 5_000)
+                    if (o >= 0) pend.addLast(longArrayOf(o.toLong(), info.presentationTimeUs * 1000L))
+                    val now = System.nanoTime()
+                    if (offset == Long.MIN_VALUE && pend.isNotEmpty()) offset = now - pend.first()[1] + jitter
+                    while (pend.isNotEmpty()) {
+                        val f = pend.first()
+                        val due = f[1] + offset
+                        if (due > now) break
+                        pend.removeFirst()
+                        val late = now - due
+                        if (late > 120_000_000L) offset += minOf(late, 160_000_000L) / 2 // rede piorou: mais buffer
+                        d.releaseOutputBuffer(f[0].toInt(), true)
+                    }
+                    if (pend.size > 4) offset -= 4_000_000L // rede melhorou: encolhe devagar
+                    if (pend.size > 7) { val f = pend.removeFirst(); d.releaseOutputBuffer(f[0].toInt(), false) }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+            for (f in pend) try { d.releaseOutputBuffer(f[0].toInt(), false) } catch (_: Exception) {}
+        }, "remote-out-$host").apply { start() }
+    }
+
     private fun releaseDecoder() {
         val d = decoder ?: return
         decoder = null
+        outRunning = false
+        try { outThread?.join(500) } catch (_: Exception) {}
+        outThread = null
         try { d.stop() } catch (_: Exception) {}
         try { d.release() } catch (_: Exception) {}
     }

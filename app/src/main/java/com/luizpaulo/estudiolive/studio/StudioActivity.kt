@@ -1218,6 +1218,10 @@ class StudioActivity : AppCompatActivity() {
         val recResList = listOf(720, 1080, 1440)
         val (recRes, recResIds) = group(listOf("720p", "1080p", "1440p"), recResList.indexOf(Prefs.recRes(this)).coerceAtLeast(1))
         val (recQ, recQIds) = group(listOf("Leve", "Equilibrado", "Máxima"), Prefs.recQuality(this))
+        val recHint = TextView(this).apply {
+            textSize = 12f; setTextColor(Color.parseColor("#9A9DA6")); setPadding(0, dp(4), 0, 0)
+            text = "10 minutos ≈ 60 MB (Leve) · 100 MB (Equilibrado) · 200 MB (Máxima)"
+        }
         val (res, resIds) = group(listOf("720p", "1080p"), if (Prefs.resolution(this) >= 1080) 1 else 0)
         val kbps = EditText(this).apply { hint = "Qualidade da live (kbps)"; inputType = InputType.TYPE_CLASS_NUMBER; setText(Prefs.bitrateKbps(this@StudioActivity).toString()) }
 
@@ -1255,6 +1259,7 @@ class StudioActivity : AppCompatActivity() {
         box.addView(recRes)
         box.addView(label("Gravação — tamanho do arquivo"))
         box.addView(recQ)
+        box.addView(recHint)
         box.addView(label("Transmissão"))
         box.addView(res)
         box.addView(kbps)

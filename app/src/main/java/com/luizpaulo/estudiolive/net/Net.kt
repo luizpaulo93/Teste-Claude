@@ -30,6 +30,8 @@ class ClientConn(private val socket: Socket, private val onNeedKey: () -> Unit) 
 
     private val queue = LinkedBlockingQueue<Msg>()
     @Volatile var alive = true; private set
+    /** Quantos pacotes estão esperando para sair (rede apertada = fila cresce). */
+    val queued get() = queue.size
     private var waitKey = false
     val address: String = socket.inetAddress?.hostAddress ?: ""
 
@@ -67,7 +69,7 @@ class ClientConn(private val socket: Socket, private val onNeedKey: () -> Unit) 
         if (!alive) return
         synchronized(this) {
             if (type == Proto.VIDEO || type == Proto.VIDEO_KEY) {
-                if (queue.size > 90) {
+                if (queue.size > 45) {
                     queue.removeIf { it.type == Proto.VIDEO || it.type == Proto.VIDEO_KEY }
                     waitKey = true
                     onNeedKey()
