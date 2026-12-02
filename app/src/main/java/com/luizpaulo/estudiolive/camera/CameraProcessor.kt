@@ -10,6 +10,7 @@ import android.opengl.GLES20
 import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
 import android.view.Surface
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.Segmentation
@@ -22,13 +23,15 @@ import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 /**
- * Processa a câmera do celular na GPU:
- *  - gira/corta para horizontal ou vertical
- *  - suaviza a pele e ilumina
- *  - recorta a pessoa com IA (ML Kit) para desfocar ou remover o fundo
- *  - ao remover o fundo, envia a transparência junto (metade da imagem = cor, outra metade = máscara)
+ * Processa a câmera do celular na GPU.
+ *
+ * Recorte sincronizado (como em ferramentas profissionais): cada quadro fica guardado
+ * numa fila curta e só é enviado quando o recorte DAQUELE quadro (ou dos vizinhos,
+ * interpolado) está pronto. Assim o recorte nunca "corre atrás" da pessoa. O atraso
+ * é adaptativo (≈ tempo da IA) e o áudio é atrasado na mesma medida.
  */
 class CameraProcessor(ctx: Context) {
     companion object {
@@ -38,6 +41,8 @@ class CameraProcessor(ctx: Context) {
         const val PACK_NONE = 0
         const val PACK_BOTTOM = 1 // cor em cima, máscara embaixo
         const val PACK_RIGHT = 2  // cor à esquerda, máscara à direita
+        private const val TAG = "CameraProcessor"
+        private const val MASK_SLOTS = 4
 
         private const val VS = """
 attribute vec2 aPos;
@@ -72,8 +77,7 @@ void main() {
   gl_FragColor = c;
 }
 """
-        // Suavização de pele: média ponderada por semelhança de cor (filtro "bilateral"),
-        // aplicada só nos tons de pele, preservando contornos (olhos, boca, cabelo).
+        // Suavização de pele: filtro bilateral só nos tons de pele (preserva olhos, boca, cabelo).
         private const val FS_BEAUTY = """
 precision mediump float;
 varying vec2 vUv;
@@ -102,18 +106,17 @@ void main() {
 }
 """
         /*
-         * Refinamento da máscara (filtro bilateral conjunto, como no Google Meet):
-         * a máscara da IA (baixa resolução) é ajustada às bordas reais da imagem em alta
-         * resolução — fios de cabelo e contornos são respeitados — e suavizada no tempo.
+         * Refinamento (filtro bilateral conjunto): ajusta a máscara da IA às bordas reais da
+         * imagem em alta resolução. uT interpola entre as máscaras dos quadros vizinhos.
          */
         private const val FS_REFINE = """
 precision mediump float;
 varying vec2 vUv;
 uniform sampler2D uImg;
-uniform sampler2D uMask;
-uniform sampler2D uPrev;
+uniform sampler2D uMaskA;
+uniform sampler2D uMaskB;
+uniform float uT;
 uniform vec2 uMaskTexel;
-uniform float uBlend;
 void main() {
   vec3 c0 = texture2D(uImg, vUv).rgb;
   float sum = 0.0;
@@ -121,8 +124,9 @@ void main() {
   for (int y = -2; y <= 2; y++) {
     for (int x = -2; x <= 2; x++) {
       vec2 uv = vUv + vec2(float(x), float(y)) * uMaskTexel;
+      vec2 mv = vec2(uv.x, 1.0 - uv.y);
       vec3 c = texture2D(uImg, uv).rgb;
-      float m = texture2D(uMask, vec2(uv.x, 1.0 - uv.y)).r;
+      float m = mix(texture2D(uMaskA, mv).r, texture2D(uMaskB, mv).r, uT);
       vec3 d = c - c0;
       float w = exp(-dot(d, d) * 40.0 - float(x * x + y * y) * 0.22);
       sum += m * w;
@@ -130,12 +134,10 @@ void main() {
     }
   }
   float m = sum / ws;
-  float p = texture2D(uPrev, vUv).r;
-  m = mix(p, m, uBlend);
   gl_FragColor = vec4(m, m, m, 1.0);
 }
 """
-        // Reduz e "apaga" a pessoa antes de desfocar (evita o halo/silhueta no fundo desfocado).
+        // Reduz e "apaga" a pessoa antes de desfocar (evita halo/silhueta no fundo desfocado).
         private const val FS_MASKDOWN = """
 precision mediump float;
 varying vec2 vUv;
@@ -208,6 +210,7 @@ void main() {
         }
     }
 
+    private val appCtx = ctx.applicationContext
     private val thread = HandlerThread("cam-proc").apply { start() }
     private val gl = Handler(thread.looper)
     private lateinit var egl: EglCore
@@ -228,34 +231,58 @@ void main() {
         put(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)); position(0)
     }
 
-    // Ajustes (podem mudar a qualquer momento)
+    // ---------- Ajustes ----------
     @Volatile var bgMode = BG_NONE
     @Volatile var beauty = 0f
     @Volatile var bright = 0f
     @Volatile var mirror = false
-    /** Suavidade da borda do recorte (0 = nítida, 1 = bem suave). */
+    /** Suavidade da borda (0 = nítida, 1 = degradê bem suave). */
     @Volatile var edge = 0.4f
     /** Intensidade do desfoque do fundo (0..1). */
     @Volatile var blurAmount = 0.6f
+    /** Recorte profissional (RVM) ligado nas configurações. */
+    @Volatile var proMatting = true
+    /** Atraso atual da imagem (para atrasar o áudio igual). */
+    @Volatile var delayNs = 0L
+        private set
+    /** Avisado quando o atraso muda (ms), para sincronizar o áudio no tablet. */
+    var onDelay: ((Int) -> Unit)? = null
+    private var lastReportedDelayMs = -1
 
+    // ---------- Estado da GPU ----------
     private var outW = 1280
     private var outH = 720
     private val stM = FloatArray(16)
     private val camM = FloatArray(16)
     private val fullM = FloatArray(16)
+    private val mirrorM = FloatArray(16)
+    private val tmpM = FloatArray(16)
     private var base: Fbo? = null
     private var smooth: Fbo? = null
     private var blurA: Fbo? = null
     private var blurB: Fbo? = null
+    private var refined: Fbo? = null
+    private var featherA: Fbo? = null
+    private var featherB: Fbo? = null
     private var seg: Fbo? = null
-    private var maskTex = 0
-    private var hasMask = false
+    private var mat: Fbo? = null
+    private val offsets = FloatArray(32)
+
+    // Fila de quadros (para sincronizar com o recorte)
+    private var ring: Array<Fbo> = emptyArray()
+    private var ringTs = LongArray(0)
+    private var ringIdx = LongArray(0)
+    private var frameIdx = 0L
+    private var lastOut = -1L
+
+    // Máscaras recentes (cada uma ligada ao número do quadro de onde veio)
+    private val maskTex = IntArray(MASK_SLOTS)
+    private val maskIdx = LongArray(MASK_SLOTS) { -1L }
     private var maskW = 256
     private var maskH = 256
-    private var refA: Fbo? = null
-    private var refB: Fbo? = null
-    private var refFirst = true
-    private val offsets = FloatArray(32)
+    private var latencyEma = 0.0
+    private var intervalEma = 0.0
+    private var lastArrival = 0L
 
     private var enc: EGLSurface = EGL14.EGL_NO_SURFACE
     private var encPack = PACK_NONE
@@ -264,6 +291,7 @@ void main() {
     private var prevW = 0
     private var prevH = 0
 
+    // ---------- IA ----------
     private val segmenter = Segmentation.getClient(
         SelfieSegmenterOptions.Builder()
             .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
@@ -272,36 +300,14 @@ void main() {
     )
     private val segExec = Executors.newSingleThreadExecutor()
     @Volatile private var matting: Matting? = null
-    private var mat: Fbo? = null
-    private var matBuf: ByteBuffer? = null
-    private var matSrc: FloatBuffer? = null
     @Volatile private var mattingLoading = false
     private var mattingFirstRun = true
-    private val appCtx = ctx.applicationContext
-    /** Recorte profissional (RVM) ligado nas configurações. */
-    @Volatile var proMatting = true
     private val useMatting get() = proMatting && matting?.available == true
-
-    /** Carrega o RVM só quando o fundo é desfocado/removido (e se não travou antes). */
-    private fun ensureMatting() {
-        if (!proMatting || matting != null || mattingLoading) return
-        if (!Matting.allowed(appCtx)) { proMatting = false; return }
-        mattingLoading = true
-        segExec.execute {
-            try {
-                Matting.mark(appCtx, "loading")
-                matting = Matting(appCtx)
-            } catch (_: Throwable) {
-            } finally {
-                Matting.mark(appCtx, null)
-                mattingLoading = false
-            }
-        }
-    }
     @Volatile private var segBusy = false
     private var segBuf: ByteBuffer? = null
     private var segBmp: Bitmap? = null
-    private var frameCount = 0L
+    private var matBuf: ByteBuffer? = null
+    private var matSrc: FloatBuffer? = null
     @Volatile private var released = false
 
     init {
@@ -320,14 +326,16 @@ void main() {
             camST = SurfaceTexture(camTex)
             camST.setOnFrameAvailableListener({ drawFrame() }, gl)
             cameraSurface = Surface(camST)
-            val t = IntArray(1)
-            GLES20.glGenTextures(1, t, 0)
-            maskTex = t[0]
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glGenTextures(MASK_SLOTS, maskTex, 0)
+            for (t in maskTex) {
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            }
+            Matrix.setIdentityM(mirrorM, 0)
+            Matrix.translateM(mirrorM, 0, 0.5f, 0f, 0f); Matrix.scaleM(mirrorM, 0, -1f, 1f, 1f); Matrix.translateM(mirrorM, 0, -0.5f, 0f, 0f)
             allocate()
         }
     }
@@ -335,33 +343,37 @@ void main() {
     private fun runSync(block: () -> Unit) {
         val latch = CountDownLatch(1)
         gl.post {
-            try { block() } catch (e: Exception) { android.util.Log.e("CameraProcessor", "gl", e) }
+            try { block() } catch (e: Exception) { Log.e(TAG, "gl", e) }
             latch.countDown()
         }
         latch.await(3, TimeUnit.SECONDS)
     }
 
     private fun allocate() {
-        listOf(base, smooth, blurA, blurB, seg, refA, refB).forEach { it?.release() }
-        refA = Fbo(maxOf(16, outW / 2), maxOf(16, outH / 2))
-        refB = Fbo(maxOf(16, outW / 2), maxOf(16, outH / 2))
-        refFirst = true
+        (listOf(base, smooth, blurA, blurB, refined, featherA, featherB, seg, mat) + ring.toList()).forEach { it?.release() }
         base = Fbo(outW, outH)
         smooth = Fbo(outW, outH)
         blurA = Fbo(maxOf(16, outW / 4), maxOf(16, outH / 4))
         blurB = Fbo(maxOf(16, outW / 4), maxOf(16, outH / 4))
-        mat?.release()
-        val (mw, mh) = if (outW >= outH) 512 to 288 else 288 to 512
+        refined = Fbo(maxOf(16, outW / 2), maxOf(16, outH / 2))
+        featherA = Fbo(maxOf(16, outW / 2), maxOf(16, outH / 2))
+        featherB = Fbo(maxOf(16, outW / 2), maxOf(16, outH / 2))
+        // Fila: até ~0,35 s de quadros (menos em 1080p para economizar memória)
+        val k = if (outW * outH > 1_000_000) 8 else 11
+        ring = Array(k) { Fbo(outW, outH) }
+        ringTs = LongArray(k)
+        ringIdx = LongArray(k) { -1L }
+        // Entrada da IA profissional (RVM) e da rápida (ML Kit)
+        val (mw, mh) = if (outW >= outH) 384 to 216 else 216 to 384
         mat = Fbo(mw, mh)
         matBuf = ByteBuffer.allocateDirect(mw * mh * 4).order(ByteOrder.nativeOrder())
         matSrc = ByteBuffer.allocateDirect(mw * mh * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        segExec.execute { matting?.reset() }
         val (sw, sh) = if (outW >= outH) 256 to 144 else 144 to 256
         seg = Fbo(sw, sh)
         segBuf = ByteBuffer.allocateDirect(sw * sh * 4).order(ByteOrder.nativeOrder())
         segBmp = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
-        hasMask = false
-        // Amostras da suavização: dois anéis (raio ~3 e ~6 px em 720p).
+        resetSync()
+        segExec.execute { matting?.reset() }
         val scale = minOf(outW, outH) / 720f
         for (i in 0 until 16) {
             val ang = (i % 8) * (Math.PI / 4) + if (i >= 8) Math.PI / 8 else 0.0
@@ -371,10 +383,25 @@ void main() {
         }
     }
 
-    /**
-     * Configura a câmera: tamanho capturado, orientação do sensor, rotação da tela e tamanho de saída.
-     * A imagem da câmera chega "em pé" na orientação natural do aparelho; giramos conforme a tela.
-     */
+    private fun resetSync() {
+        for (i in maskIdx.indices) maskIdx[i] = -1L
+        for (i in ringIdx.indices) ringIdx[i] = -1L
+        lastOut = -1L
+        latencyEma = 0.0
+        intervalEma = 0.0
+        lastArrival = 0L
+        setDelay(0L)
+    }
+
+    private fun setDelay(ns: Long) {
+        delayNs = ns
+        val ms = (ns / 1_000_000L).toInt()
+        if (abs(ms - lastReportedDelayMs) >= 15 || (ms == 0 && lastReportedDelayMs != 0)) {
+            lastReportedDelayMs = ms
+            onDelay?.invoke(ms)
+        }
+    }
+
     fun configure(capW: Int, capH: Int, sensor: Int, displayRotation: Int, ow: Int, oh: Int) {
         runSync {
             camST.setDefaultBufferSize(capW, capH)
@@ -415,7 +442,7 @@ void main() {
         }
     }
 
-    // ---------- Desenho ----------
+    // ---------- Primitivas de desenho ----------
 
     private fun drawQuad(prog: Int) {
         val a = GLES20.glGetAttribLocation(prog, "aPos")
@@ -447,43 +474,28 @@ void main() {
         drawQuad(pBlur)
     }
 
+    /** Faixa de transição da borda. Borda nítida = faixa estreita; suave = faixa larga. */
     private fun edgeRange(): Pair<Float, Float> {
-        val soft = 0.04f + edge.coerceIn(0f, 1f) * 0.30f
-        val center = if (useMatting) 0.5f else 0.46f
-        return (center - soft).coerceAtLeast(0.01f) to (center + soft).coerceAtMost(0.99f)
+        val e = edge.coerceIn(0f, 1f)
+        val half = 0.08f + e * 0.40f
+        val center = if (useMatting) 0.5f else 0.47f
+        return (center - half).coerceAtLeast(0.01f) to (center + half).coerceAtMost(0.99f)
     }
 
-    private fun composite(fg: Int, mode: Int) {
+    private fun composite(fg: Int, mask: Fbo?, mode: Int) {
         GLES20.glUseProgram(pComp)
         tex(0, GLES20.GL_TEXTURE_2D, fg, pComp, "uFg")
         tex(1, GLES20.GL_TEXTURE_2D, blurA?.tex ?: fg, pComp, "uBg")
-        tex(2, GLES20.GL_TEXTURE_2D, refined()?.tex ?: maskTex, pComp, "uMask")
+        tex(2, GLES20.GL_TEXTURE_2D, mask?.tex ?: fg, pComp, "uMask")
         GLES20.glUniform1f(GLES20.glGetUniformLocation(pComp, "uMode"), mode.toFloat())
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(pComp, "uHasMask"), if (hasMask) 1f else 0f)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(pComp, "uHasMask"), if (mask != null) 1f else 0f)
+        GLES20.glUniform3f(GLES20.glGetUniformLocation(pComp, "uSolid"), 0.12f, 0.13f, 0.16f)
         val (e0, e1) = edgeRange()
         GLES20.glUniform2f(GLES20.glGetUniformLocation(pComp, "uEdge"), e0, e1)
-        GLES20.glUniform3f(GLES20.glGetUniformLocation(pComp, "uSolid"), 0.12f, 0.13f, 0.16f)
         drawQuad(pComp)
     }
 
-    /** Última máscara refinada (alterna entre refA e refB). */
-    private var refIsA = true
-    private fun refined(): Fbo? = if (!hasMask) null else if (refIsA) refA else refB
-
-    private fun refine(fg: Fbo) {
-        val dst = (if (refIsA) refB else refA) ?: return
-        val prev = (if (refIsA) refA else refB) ?: return
-        dst.bind()
-        GLES20.glUseProgram(pRefine)
-        tex(0, GLES20.GL_TEXTURE_2D, fg.tex, pRefine, "uImg")
-        tex(1, GLES20.GL_TEXTURE_2D, maskTex, pRefine, "uMask")
-        tex(2, GLES20.GL_TEXTURE_2D, prev.tex, pRefine, "uPrev")
-        GLES20.glUniform2f(GLES20.glGetUniformLocation(pRefine, "uMaskTexel"), 1f / maskW, 1f / maskH)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(pRefine, "uBlend"), if (refFirst) 1f else if (useMatting) 0.85f else 0.6f)
-        drawQuad(pRefine)
-        refFirst = false
-        refIsA = !refIsA
-    }
+    // ---------- Quadro a quadro ----------
 
     private fun drawFrame() {
         if (released) return
@@ -492,19 +504,15 @@ void main() {
             camST.updateTexImage()
             camST.getTransformMatrix(stM)
             val b = base ?: return
-            frameCount++
+            val now = System.nanoTime()
 
             // 1) câmera -> imagem em pé, na orientação e proporção de saída
             b.bind()
             GLES20.glUseProgram(pCam)
             Matrix.multiplyMM(fullM, 0, stM, 0, camM, 0)
             if (mirror) {
-                val m = FloatArray(16)
-                Matrix.setIdentityM(m, 0)
-                Matrix.translateM(m, 0, 0.5f, 0f, 0f); Matrix.scaleM(m, 0, -1f, 1f, 1f); Matrix.translateM(m, 0, -0.5f, 0f, 0f)
-                val t = FloatArray(16)
-                Matrix.multiplyMM(t, 0, fullM, 0, m, 0)
-                System.arraycopy(t, 0, fullM, 0, 16)
+                Matrix.multiplyMM(tmpM, 0, fullM, 0, mirrorM, 0)
+                System.arraycopy(tmpM, 0, fullM, 0, 16)
             }
             GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(pCam, "uM"), 1, false, fullM, 0)
             tex(0, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, camTex, pCam, "uTex")
@@ -524,162 +532,263 @@ void main() {
                 fg = s
             }
 
-            // 3) recorte da pessoa (IA) e fundo desfocado
             val mode = bgMode
-            if (mode == BG_NONE && hasMask) { hasMask = false; refFirst = true }
-            if (mode != BG_NONE) {
-                requestSegmentation(fg)
-                if (hasMask) refine(fg)
-                if (mode == BG_BLUR) {
-                    val a = blurA!!
-                    val bb = blurB!!
-                    val ref = refined()
-                    if (ref != null) {
-                        a.bind()
-                        GLES20.glUseProgram(pMaskDown)
-                        tex(0, GLES20.GL_TEXTURE_2D, fg.tex, pMaskDown, "uTex")
-                        tex(1, GLES20.GL_TEXTURE_2D, ref.tex, pMaskDown, "uMask")
-                        val (e0, e1) = edgeRange()
-                        GLES20.glUniform2f(GLES20.glGetUniformLocation(pMaskDown, "uEdge"), e0, e1)
-                        drawQuad(pMaskDown)
-                    } else {
-                        copy(fg.tex, a, false)
-                    }
-                    val k = 0.5f + blurAmount.coerceIn(0f, 1f) * 1.6f
-                    blur(a, bb, 1f * k, 0f); blur(bb, a, 0f, 1f * k)
-                    blur(a, bb, 2.5f * k, 0f); blur(bb, a, 0f, 2.5f * k)
-                    blur(a, bb, 4.5f * k, 0f); blur(bb, a, 0f, 4.5f * k)
-                    blur(a, bb, 7f * k, 0f); blur(bb, a, 0f, 7f * k)
-                }
-            }
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-
-            // 4) saída para o codificador (vídeo enviado ao estúdio)
-            if (enc != EGL14.EGL_NO_SURFACE) {
-                egl.makeCurrent(enc)
-                when (encPack) {
-                    PACK_BOTTOM -> {
-                        GLES20.glViewport(0, outH, outW, outH); composite(fg.tex, 0)
-                        GLES20.glViewport(0, 0, outW, outH); composite(fg.tex, 3)
-                    }
-                    PACK_RIGHT -> {
-                        GLES20.glViewport(0, 0, outW, outH); composite(fg.tex, 0)
-                        GLES20.glViewport(outW, 0, outW, outH); composite(fg.tex, 3)
-                    }
-                    else -> {
-                        GLES20.glViewport(0, 0, outW, outH)
-                        composite(fg.tex, if (mode == BG_BLUR) 1 else 0)
-                    }
-                }
-                egl.setTime(enc, System.nanoTime())
-                egl.swap(enc)
+            if (mode == BG_NONE) {
+                if (delayNs != 0L || lastOut >= 0) resetSync()
+                output(fg.tex, null, BG_NONE)
+                return
             }
 
-            // 5) prévia na tela do celular
-            if (prev != EGL14.EGL_NO_SURFACE && prevW > 0 && prevH > 0) {
-                egl.makeCurrent(prev)
-                GLES20.glViewport(0, 0, prevW, prevH)
-                GLES20.glClearColor(0f, 0f, 0f, 1f)
-                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                var vw = prevW
-                var vh = prevW * outH / outW
-                if (vh > prevH) { vh = prevH; vw = prevH * outW / outH }
-                GLES20.glViewport((prevW - vw) / 2, (prevH - vh) / 2, vw, vh)
-                composite(fg.tex, mode)
-                egl.swap(prev)
+            // 3) guarda o quadro na fila e pede o recorte dele
+            val k = ring.size
+            val idx = frameIdx++
+            val slot = (idx % k).toInt()
+            copy(fg.tex, ring[slot], false)
+            ringTs[slot] = now
+            ringIdx[slot] = idx
+            requestSegmentation(ring[slot], idx, now)
+
+            // 4) escolhe o quadro a enviar: o mais novo que já passou do atraso
+            val target = now - delayNs
+            var best = -1
+            for (i in 0 until k) {
+                val ii = ringIdx[i]
+                if (ii > lastOut && ringTs[i] <= target && (best < 0 || ii > ringIdx[best])) best = i
             }
+            if (best < 0) return
+            val j = ringIdx[best]
+            lastOut = j
+            val frame = ring[best]
+
+            // 5) máscara do mesmo quadro (interpolada entre os vizinhos)
+            val mask = maskFor(frame, j)
+
+            // 6) fundo desfocado sem halo
+            if (mode == BG_BLUR) {
+                val a = blurA!!
+                val bb = blurB!!
+                if (mask != null) {
+                    a.bind()
+                    GLES20.glUseProgram(pMaskDown)
+                    tex(0, GLES20.GL_TEXTURE_2D, frame.tex, pMaskDown, "uTex")
+                    tex(1, GLES20.GL_TEXTURE_2D, mask.tex, pMaskDown, "uMask")
+                    val (e0, e1) = edgeRange()
+                    GLES20.glUniform2f(GLES20.glGetUniformLocation(pMaskDown, "uEdge"), e0, e1)
+                    drawQuad(pMaskDown)
+                } else {
+                    copy(frame.tex, a, false)
+                }
+                val s = 0.5f + blurAmount.coerceIn(0f, 1f) * 1.6f
+                blur(a, bb, 1f * s, 0f); blur(bb, a, 0f, 1f * s)
+                blur(a, bb, 2.5f * s, 0f); blur(bb, a, 0f, 2.5f * s)
+                blur(a, bb, 4.5f * s, 0f); blur(bb, a, 0f, 4.5f * s)
+                blur(a, bb, 7f * s, 0f); blur(bb, a, 0f, 7f * s)
+            }
+            output(frame.tex, mask, mode)
         } catch (e: Exception) {
-            android.util.Log.e("CameraProcessor", "frame", e)
+            Log.e(TAG, "frame", e)
         }
     }
 
-    private fun uploadMask(bytes: ByteBuffer, w: Int, h: Int) {
+    /** Monta a máscara do quadro j: mistura as máscaras dos quadros vizinhos, refina e suaviza a borda. */
+    private fun maskFor(frame: Fbo, j: Long): Fbo? {
+        var a = -1
+        var b = -1
+        for (i in 0 until MASK_SLOTS) {
+            val mi = maskIdx[i]
+            if (mi < 0) continue
+            if (mi <= j && (a < 0 || mi > maskIdx[a])) a = i
+            if (mi >= j && (b < 0 || mi < maskIdx[b])) b = i
+        }
+        if (a < 0 && b < 0) return null
+        if (a < 0) a = b
+        if (b < 0) b = a
+        val t = if (maskIdx[b] > maskIdx[a]) ((j - maskIdx[a]).toFloat() / (maskIdx[b] - maskIdx[a])) else 0f
+
+        val r = refined!!
+        r.bind()
+        GLES20.glUseProgram(pRefine)
+        tex(0, GLES20.GL_TEXTURE_2D, frame.tex, pRefine, "uImg")
+        tex(1, GLES20.GL_TEXTURE_2D, maskTex[a], pRefine, "uMaskA")
+        tex(2, GLES20.GL_TEXTURE_2D, maskTex[b], pRefine, "uMaskB")
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(pRefine, "uT"), t.coerceIn(0f, 1f))
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(pRefine, "uMaskTexel"), 1f / maskW, 1f / maskH)
+        drawQuad(pRefine)
+
+        // Degradê da borda: quanto maior a suavidade, mais largo o desfoque da máscara.
+        val radius = edge.coerceIn(0f, 1f) * 3.5f
+        if (radius < 0.3f) return r
+        val fa = featherA!!
+        val fb = featherB!!
+        blur(r, fb, radius, 0f)
+        blur(fb, fa, 0f, radius)
+        return fa
+    }
+
+    /** Envia ao codificador (vídeo para o estúdio) e à prévia do celular. */
+    private fun output(fg: Int, mask: Fbo?, mode: Int) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        if (enc != EGL14.EGL_NO_SURFACE) {
+            egl.makeCurrent(enc)
+            when (encPack) {
+                PACK_BOTTOM -> {
+                    GLES20.glViewport(0, outH, outW, outH); composite(fg, mask, 0)
+                    GLES20.glViewport(0, 0, outW, outH); composite(fg, mask, 3)
+                }
+                PACK_RIGHT -> {
+                    GLES20.glViewport(0, 0, outW, outH); composite(fg, mask, 0)
+                    GLES20.glViewport(outW, 0, outW, outH); composite(fg, mask, 3)
+                }
+                else -> {
+                    GLES20.glViewport(0, 0, outW, outH)
+                    composite(fg, mask, if (mode == BG_BLUR) 1 else 0)
+                }
+            }
+            egl.setTime(enc, System.nanoTime())
+            egl.swap(enc)
+        }
+        if (prev != EGL14.EGL_NO_SURFACE && prevW > 0 && prevH > 0) {
+            egl.makeCurrent(prev)
+            GLES20.glViewport(0, 0, prevW, prevH)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            var vw = prevW
+            var vh = prevW * outH / outW
+            if (vh > prevH) { vh = prevH; vw = prevH * outW / outH }
+            GLES20.glViewport((prevW - vw) / 2, (prevH - vh) / 2, vw, vh)
+            composite(fg, mask, mode)
+            egl.swap(prev)
+        }
+        egl.makeCurrent(pbuf)
+    }
+
+    // ---------- IA (thread separada) ----------
+
+    private fun ensureMatting() {
+        if (!proMatting || matting != null || mattingLoading) return
+        if (!Matting.allowed(appCtx)) { proMatting = false; return }
+        mattingLoading = true
+        segExec.execute {
+            try {
+                Matting.mark(appCtx, "loading")
+                matting = Matting(appCtx)
+            } catch (_: Throwable) {
+            } finally {
+                Matting.mark(appCtx, null)
+                mattingLoading = false
+            }
+        }
+    }
+
+    /** Recebe uma máscara pronta (linhas de cima para baixo) do quadro idx. */
+    private fun uploadMask(bytes: ByteBuffer, w: Int, h: Int, idx: Long, requestedAt: Long) {
         gl.post {
-            if (!released) {
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
-                GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, bytes)
-                maskW = w; maskH = h
-                hasMask = true
+            try {
+                if (!released && bgMode != BG_NONE) {
+                    // usa o espaço da máscara mais antiga
+                    var slot = 0
+                    for (i in 1 until MASK_SLOTS) if (maskIdx[i] < maskIdx[slot]) slot = i
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex[slot])
+                    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+                    GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, bytes)
+                    maskIdx[slot] = idx
+                    maskW = w; maskH = h
+                    // Atraso adaptativo: tempo da IA + intervalo entre máscaras (+ folga)
+                    val now = System.nanoTime()
+                    val lat = (now - requestedAt).toDouble()
+                    latencyEma = if (latencyEma == 0.0) lat else latencyEma * 0.85 + lat * 0.15
+                    if (lastArrival != 0L) {
+                        val iv = (now - lastArrival).toDouble()
+                        intervalEma = if (intervalEma == 0.0) iv else intervalEma * 0.85 + iv * 0.15
+                    }
+                    lastArrival = now
+                    val maxDelay = (ring.size - 2) * 33_000_000L
+                    val target = (latencyEma + intervalEma * 0.6 + 10_000_000.0).toLong().coerceIn(0L, maxDelay)
+                    setDelay(if (delayNs == 0L) target else (delayNs + (target - delayNs) / 5))
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "mask", e)
             }
             segBusy = false
         }
     }
 
-    /** Recorte com o RVM: lê a imagem, roda a rede numa thread separada e envia a transparência para a GPU. */
-    private fun requestMatting(fg: Fbo) {
+    private fun requestSegmentation(frame: Fbo, idx: Long, now: Long) {
+        if (segBusy) return
+        ensureMatting()
+        if (useMatting) requestMatting(frame, idx, now) else requestMlKit(frame, idx, now)
+    }
+
+    /** Recorte profissional (RVM). */
+    private fun requestMatting(frame: Fbo, idx: Long, now: Long) {
         val m = mat ?: return
         val buf = matBuf ?: return
         val src = matSrc ?: return
-        copy(fg.tex, m, true)
+        copy(frame.tex, m, true)
         buf.rewind()
         GLES20.glReadPixels(0, 0, m.w, m.h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
         segBusy = true
         val w = m.w
         val h = m.h
         segExec.execute {
-          try {
-            val n = w * h
-            for (i in 0 until n) {
-                src.put(i, (buf.get(i * 4).toInt() and 0xff) / 255f)
-                src.put(n + i, (buf.get(i * 4 + 1).toInt() and 0xff) / 255f)
-                src.put(2 * n + i, (buf.get(i * 4 + 2).toInt() and 0xff) / 255f)
+            try {
+                val n = w * h
+                for (i in 0 until n) {
+                    src.put(i, (buf.get(i * 4).toInt() and 0xff) / 255f)
+                    src.put(n + i, (buf.get(i * 4 + 1).toInt() and 0xff) / 255f)
+                    src.put(2 * n + i, (buf.get(i * 4 + 2).toInt() and 0xff) / 255f)
+                }
+                val first = mattingFirstRun
+                if (first) Matting.mark(appCtx, "running")
+                val alpha = matting?.run(src, w, h, 0.5f)
+                if (first) { Matting.mark(appCtx, null); Matting.markXnn(appCtx, false); mattingFirstRun = false }
+                if (alpha == null) { segBusy = false; return@execute }
+                val bytes = ByteBuffer.allocateDirect(n)
+                for (i in 0 until n) bytes.put(i, (alpha[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte())
+                uploadMask(bytes, w, h, idx, now)
+            } catch (_: Throwable) {
+                segBusy = false
             }
-            if (mattingFirstRun) Matting.mark(appCtx, "running")
-            val alpha = try { matting?.run(src, w, h, 0.5f) } catch (_: Throwable) { null }
-            if (mattingFirstRun) { Matting.mark(appCtx, null); mattingFirstRun = false }
-            if (alpha == null) { segBusy = false; return@execute }
-            val bytes = ByteBuffer.allocateDirect(n)
-            for (i in 0 until n) bytes.put(i, (alpha[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte())
-            uploadMask(bytes, w, h)
-          } catch (_: Throwable) {
-            segBusy = false
-          }
         }
     }
 
-    private fun requestSegmentation(fg: Fbo) {
-        if (segBusy) return
-        ensureMatting()
-        if (useMatting) { requestMatting(fg); return }
+    /** Recorte rápido (ML Kit). */
+    private fun requestMlKit(frame: Fbo, idx: Long, now: Long) {
         val s = seg ?: return
         val buf = segBuf ?: return
         val bmp = segBmp ?: return
-        copy(fg.tex, s, true)
+        copy(frame.tex, s, true)
         buf.rewind()
         GLES20.glReadPixels(0, 0, s.w, s.h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
         buf.rewind()
         bmp.copyPixelsFromBuffer(buf)
         segBusy = true
-        segmenter.process(InputImage.fromBitmap(bmp, 0))
-            .addOnSuccessListener(segExec) { mask ->
-                val mb = mask.buffer
-                mb.rewind()
-                val n = mask.width * mask.height
-                val bytes = ByteBuffer.allocateDirect(n)
-                val fb = mb.order(ByteOrder.nativeOrder()).asFloatBuffer()
-                for (i in 0 until n) bytes.put((fb.get(i).coerceIn(0f, 1f) * 255f).toInt().toByte())
-                bytes.rewind()
-                val w = mask.width
-                val h = mask.height
-                gl.post {
-                    if (!released) {
-                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
-                        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-                        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, bytes)
-                        maskW = w; maskH = h
-                        hasMask = true
+        try {
+            segmenter.process(InputImage.fromBitmap(bmp, 0))
+                .addOnSuccessListener(segExec) { mask ->
+                    try {
+                        val mb = mask.buffer
+                        mb.rewind()
+                        val n = mask.width * mask.height
+                        val bytes = ByteBuffer.allocateDirect(n)
+                        val fb = mb.order(ByteOrder.nativeOrder()).asFloatBuffer()
+                        for (i in 0 until n) bytes.put(i, (fb.get(i).coerceIn(0f, 1f) * 255f).toInt().toByte())
+                        uploadMask(bytes, mask.width, mask.height, idx, now)
+                    } catch (_: Throwable) {
+                        segBusy = false
                     }
-                    segBusy = false
                 }
-            }
-            .addOnFailureListener(segExec) { segBusy = false }
+                .addOnFailureListener(segExec) { segBusy = false }
+        } catch (_: Throwable) {
+            segBusy = false
+        }
     }
 
     fun release() {
         released = true
         runSync {
-            listOf(base, smooth, blurA, blurB, seg, refA, refB, mat).forEach { it?.release() }
+            (listOf(base, smooth, blurA, blurB, refined, featherA, featherB, seg, mat) + ring.toList()).forEach { it?.release() }
+            GLES20.glDeleteTextures(MASK_SLOTS, maskTex, 0)
             if (enc != EGL14.EGL_NO_SURFACE) egl.destroy(enc)
             if (prev != EGL14.EGL_NO_SURFACE) egl.destroy(prev)
             try { cameraSurface.release() } catch (_: Exception) {}

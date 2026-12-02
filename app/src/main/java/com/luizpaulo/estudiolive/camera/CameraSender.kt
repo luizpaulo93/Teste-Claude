@@ -46,6 +46,14 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
     private var capSize = Size(1280, 720)
     private var sensor = 90
     private var cameraId: String? = null
+    @Volatile private var delayMs = 0
+
+    init {
+        processor.onDelay = { ms ->
+            delayMs = ms
+            client?.send(Proto.DELAY, 0, java.nio.ByteBuffer.allocate(4).putInt(ms).array())
+        }
+    }
 
     fun startServer() {
         thread(name = "server") {
@@ -61,6 +69,7 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
                     client = c
                     c.send(Proto.INFO, 0, info.toByteArray())
                     csd?.let { c.send(Proto.CSD, 0, it) }
+                    c.send(Proto.DELAY, 0, java.nio.ByteBuffer.allocate(4).putInt(delayMs).array())
                     encoder?.requestKeyFrame()
                     onStatus(true, c.address)
                     thread(name = "watch") {
@@ -204,6 +213,8 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
                 rec.startRecording()
                 val frame = ShortArray(Denoiser.FRAME)
                 var filled = 0
+                // Fila para atrasar o som na mesma medida da imagem (sincronia labial)
+                val pending = ArrayDeque<Pair<Long, ByteArray>>()
                 while (audioRunning) {
                     val n = rec.read(frame, filled, frame.size - filled)
                     if (n < 0) break
@@ -217,7 +228,13 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
                         bytes[2 * i] = v.toByte()
                         bytes[2 * i + 1] = (v shr 8).toByte()
                     }
-                    client?.send(Proto.AUDIO, System.nanoTime() / 1000, bytes)
+                    val now = System.nanoTime()
+                    pending.addLast(now to bytes)
+                    val cutoff = now - processor.delayNs
+                    while (pending.isNotEmpty() && (pending.first().first <= cutoff || pending.size > 60)) {
+                        val (t, b) = pending.removeFirst()
+                        client?.send(Proto.AUDIO, t / 1000, b)
+                    }
                 }
             } catch (_: Exception) {
             } finally {

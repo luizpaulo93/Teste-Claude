@@ -20,6 +20,7 @@ object Proto {
     const val VIDEO = 2
     const val AUDIO = 3
     const val VIDEO_KEY = 4
+    const val DELAY = 5 // atraso da imagem (ms) por causa do recorte
     const val SERVICE_TYPE = "_estudiolive._tcp."
 }
 

@@ -25,10 +25,27 @@ class Matting(ctx: Context) {
             val e = OrtEnvironment.getEnvironment()
             env = e
             val bytes = ctx.assets.open(MODEL).use { it.readBytes() }
-            val opts = OrtSession.SessionOptions()
-            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            opts.setIntraOpNumThreads(4)
-            session = e.createSession(bytes, opts)
+            // Acelerador XNNPACK (otimizado para processadores ARM). Se já travou antes, não usa.
+            if (xnnAllowed(ctx)) {
+                try {
+                    markXnn(ctx, true)
+                    val ox = OrtSession.SessionOptions()
+                    ox.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    ox.setIntraOpNumThreads(1)
+                    ox.addXnnpack(mapOf("intra_op_num_threads" to "4"))
+                    session = e.createSession(bytes, ox)
+                    Log.i(TAG, "RVM com XNNPACK")
+                } catch (t: Throwable) {
+                    markXnn(ctx, false)
+                    session = null
+                }
+            }
+            if (session == null) {
+                val opts = OrtSession.SessionOptions()
+                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                opts.setIntraOpNumThreads(4)
+                session = e.createSession(bytes, opts)
+            }
             Log.i(TAG, "RVM carregado")
         } catch (e: Throwable) {
             Log.w(TAG, "RVM indisponível: ${e.message}")
@@ -103,12 +120,25 @@ class Matting(ctx: Context) {
 
         fun allowed(c: Context): Boolean {
             val p = prefs(c)
+            // Travou usando o acelerador: desliga só o acelerador e tenta de novo sem ele.
+            if (p.getString("xnnstate", null) != null) {
+                p.edit().putBoolean("xnnDisabled", true).remove("xnnstate").remove("state").commit()
+                return !p.getBoolean("disabled", false)
+            }
             if (p.getBoolean("disabled", false)) return false
             if (p.getString("state", null) != null) {
                 p.edit().putBoolean("disabled", true).putBoolean("justDisabled", true).remove("state").commit()
                 return false
             }
             return true
+        }
+
+        fun xnnAllowed(c: Context) = !prefs(c).getBoolean("xnnDisabled", false)
+
+        fun markXnn(c: Context, on: Boolean) {
+            val e = prefs(c).edit()
+            if (on) e.putString("xnnstate", "on") else e.remove("xnnstate")
+            e.commit()
         }
 
         fun mark(c: Context, state: String?) {

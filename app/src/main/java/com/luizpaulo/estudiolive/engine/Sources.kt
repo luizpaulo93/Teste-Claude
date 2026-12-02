@@ -211,6 +211,10 @@ class LocalCameraSource(private val ctx: Context, private val cameraId: String) 
 /** Estado das câmeras de celular conectadas (para mostrar na interface). */
 object RemoteStatus {
     val connected = ConcurrentHashMap<String, Boolean>()
+    /** Atraso da imagem de cada celular (ms), para atrasar o microfone do tablet igual. */
+    val delayMs = ConcurrentHashMap<String, Int>()
+
+    fun maxDelayMs(): Int = delayMs.entries.filter { connected[it.key] == true }.maxOfOrNull { it.value } ?: 0
 }
 
 /** Câmera do celular recebida pela rede Wi‑Fi. */
@@ -303,6 +307,7 @@ class RemoteCameraSource(private val host: String) : OesSource("remote:$host") {
                 }
             }
             Proto.AUDIO -> RemoteAudioHub.push(host, data)
+            Proto.DELAY -> if (data.size >= 4) RemoteStatus.delayMs[host] = java.nio.ByteBuffer.wrap(data).int
         }
     }
 
@@ -318,6 +323,7 @@ class RemoteCameraSource(private val host: String) : OesSource("remote:$host") {
         try { socket?.close() } catch (_: Exception) {}
         try { thread?.join(1500) } catch (_: Exception) {}
         RemoteStatus.connected.remove(host)
+        RemoteStatus.delayMs.remove(host)
         releaseOes()
     }
 }

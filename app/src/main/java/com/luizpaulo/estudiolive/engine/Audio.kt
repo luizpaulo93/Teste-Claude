@@ -23,14 +23,26 @@ const val SAMPLE_RATE = 48000
 const val AAC_FRAMES = 1024
 
 /** Buffer circular de áudio estéreo (amostras de 16 bits intercaladas). */
-class AudioRing(private val cap: Int = SAMPLE_RATE) {
+class AudioRing(private val cap: Int = SAMPLE_RATE * 2) {
     private val buf = ShortArray(cap)
     private var r = 0
     private var w = 0
     private var size = 0
     private var primed = false
-    private val prime = AAC_FRAMES * 2 * 3
-    private val maxLatency = SAMPLE_RATE / 2 // 0,25 s estéreo
+    private val basePrime = AAC_FRAMES * 2 * 3
+    private var prime = basePrime
+    private var maxLatency = basePrime + SAMPLE_RATE / 2 // + 0,25 s estéreo
+
+    /** Atrasa a saída em [ms] (para casar o som com a imagem atrasada da câmera). */
+    @Synchronized
+    fun setDelay(ms: Int) {
+        val p = basePrime + ((ms.coerceIn(0, 600) * SAMPLE_RATE / 1000) * 2)
+        if (abs(p - prime) > SAMPLE_RATE * 2 * 20 / 1000) {
+            prime = p
+            maxLatency = p + SAMPLE_RATE / 2
+            primed = false
+        }
+    }
 
     @Synchronized
     fun write(src: ShortArray, n: Int) {
@@ -252,7 +264,9 @@ class AudioMixer(private val ctx: Context) {
                 t0 = System.nanoTime(); k = 0; continue
             }
             java.util.Arrays.fill(acc, 0)
-            micLevel = mixIn(mic, micGain, tmp, acc)
+            val m = mic
+            if (m is RecordInput && k % 20L == 0L) m.ring.setDelay(RemoteStatus.maxDelayMs())
+            micLevel = mixIn(m, micGain, tmp, acc)
             sysLevel = mixIn(system, sysGain, tmp, acc)
             for (i in 0 until n) out[i] = acc[i].coerceIn(-32768, 32767).toShort()
             val enc = encoder
