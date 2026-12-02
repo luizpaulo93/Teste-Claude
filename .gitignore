@@ -5,3 +5,4 @@ local.properties
 *.iml
 app/src/main/cpp/rnnoise/
 .cxx/
+app/src/main/assets/rvm.onnx

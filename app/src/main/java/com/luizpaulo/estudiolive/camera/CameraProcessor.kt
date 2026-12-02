@@ -1,5 +1,6 @@
 package com.luizpaulo.estudiolive.camera
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
@@ -29,7 +30,7 @@ import java.util.concurrent.TimeUnit
  *  - recorta a pessoa com IA (ML Kit) para desfocar ou remover o fundo
  *  - ao remover o fundo, envia a transparência junto (metade da imagem = cor, outra metade = máscara)
  */
-class CameraProcessor {
+class CameraProcessor(ctx: Context) {
     companion object {
         const val BG_NONE = 0
         const val BG_BLUR = 1
@@ -270,6 +271,11 @@ void main() {
             .build()
     )
     private val segExec = Executors.newSingleThreadExecutor()
+    @Volatile private var matting: Matting? = null
+    private var mat: Fbo? = null
+    private var matBuf: ByteBuffer? = null
+    private var matSrc: FloatBuffer? = null
+    private val useMatting get() = matting?.available == true
     @Volatile private var segBusy = false
     private var segBuf: ByteBuffer? = null
     private var segBmp: Bitmap? = null
@@ -277,6 +283,8 @@ void main() {
     @Volatile private var released = false
 
     init {
+        val app = ctx.applicationContext
+        segExec.execute { matting = Matting(app) }
         runSync {
             egl = EglCore()
             pbuf = egl.pbuffer()
@@ -322,6 +330,12 @@ void main() {
         smooth = Fbo(outW, outH)
         blurA = Fbo(maxOf(16, outW / 4), maxOf(16, outH / 4))
         blurB = Fbo(maxOf(16, outW / 4), maxOf(16, outH / 4))
+        mat?.release()
+        val (mw, mh) = if (outW >= outH) 512 to 288 else 288 to 512
+        mat = Fbo(mw, mh)
+        matBuf = ByteBuffer.allocateDirect(mw * mh * 4).order(ByteOrder.nativeOrder())
+        matSrc = ByteBuffer.allocateDirect(mw * mh * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        segExec.execute { matting?.reset() }
         val (sw, sh) = if (outW >= outH) 256 to 144 else 144 to 256
         seg = Fbo(sw, sh)
         segBuf = ByteBuffer.allocateDirect(sw * sh * 4).order(ByteOrder.nativeOrder())
@@ -415,7 +429,7 @@ void main() {
 
     private fun edgeRange(): Pair<Float, Float> {
         val soft = 0.04f + edge.coerceIn(0f, 1f) * 0.30f
-        val center = 0.46f // leve tendência a manter cabelo e contornos
+        val center = if (useMatting) 0.5f else 0.46f
         return (center - soft).coerceAtLeast(0.01f) to (center + soft).coerceAtMost(0.99f)
     }
 
@@ -445,7 +459,7 @@ void main() {
         tex(1, GLES20.GL_TEXTURE_2D, maskTex, pRefine, "uMask")
         tex(2, GLES20.GL_TEXTURE_2D, prev.tex, pRefine, "uPrev")
         GLES20.glUniform2f(GLES20.glGetUniformLocation(pRefine, "uMaskTexel"), 1f / maskW, 1f / maskH)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(pRefine, "uBlend"), if (refFirst) 1f else 0.6f)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(pRefine, "uBlend"), if (refFirst) 1f else if (useMatting) 0.85f else 0.6f)
         drawQuad(pRefine)
         refFirst = false
         refIsA = !refIsA
@@ -559,8 +573,48 @@ void main() {
         }
     }
 
+    private fun uploadMask(bytes: ByteBuffer, w: Int, h: Int) {
+        gl.post {
+            if (!released) {
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
+                GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, bytes)
+                maskW = w; maskH = h
+                hasMask = true
+            }
+            segBusy = false
+        }
+    }
+
+    /** Recorte com o RVM: lê a imagem, roda a rede numa thread separada e envia a transparência para a GPU. */
+    private fun requestMatting(fg: Fbo) {
+        val m = mat ?: return
+        val buf = matBuf ?: return
+        val src = matSrc ?: return
+        copy(fg.tex, m, true)
+        buf.rewind()
+        GLES20.glReadPixels(0, 0, m.w, m.h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+        segBusy = true
+        val w = m.w
+        val h = m.h
+        segExec.execute {
+            val n = w * h
+            for (i in 0 until n) {
+                src.put(i, (buf.get(i * 4).toInt() and 0xff) / 255f)
+                src.put(n + i, (buf.get(i * 4 + 1).toInt() and 0xff) / 255f)
+                src.put(2 * n + i, (buf.get(i * 4 + 2).toInt() and 0xff) / 255f)
+            }
+            val alpha = matting?.run(src, w, h, 0.5f)
+            if (alpha == null) { segBusy = false; return@execute }
+            val bytes = ByteBuffer.allocateDirect(n)
+            for (i in 0 until n) bytes.put(i, (alpha[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte())
+            uploadMask(bytes, w, h)
+        }
+    }
+
     private fun requestSegmentation(fg: Fbo) {
         if (segBusy) return
+        if (useMatting) { requestMatting(fg); return }
         val s = seg ?: return
         val buf = segBuf ?: return
         val bmp = segBmp ?: return
@@ -598,7 +652,7 @@ void main() {
     fun release() {
         released = true
         runSync {
-            listOf(base, smooth, blurA, blurB, seg, refA, refB).forEach { it?.release() }
+            listOf(base, smooth, blurA, blurB, seg, refA, refB, mat).forEach { it?.release() }
             if (enc != EGL14.EGL_NO_SURFACE) egl.destroy(enc)
             if (prev != EGL14.EGL_NO_SURFACE) egl.destroy(prev)
             try { cameraSurface.release() } catch (_: Exception) {}
@@ -607,6 +661,7 @@ void main() {
             egl.release()
         }
         try { segmenter.close() } catch (_: Exception) {}
+        segExec.execute { matting?.close() }
         segExec.shutdown()
         thread.quitSafely()
     }

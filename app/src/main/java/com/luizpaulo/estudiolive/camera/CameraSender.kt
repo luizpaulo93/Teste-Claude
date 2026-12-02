@@ -31,7 +31,7 @@ class CameraSender(private val ctx: Context, private val onStatus: (connected: B
     private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var encoder: VideoEncoder? = null
-    val processor = CameraProcessor()
+    val processor = CameraProcessor(ctx)
     @Volatile private var csd: ByteArray? = null
     @Volatile private var client: ClientConn? = null
     private var server: ServerSocket? = null
