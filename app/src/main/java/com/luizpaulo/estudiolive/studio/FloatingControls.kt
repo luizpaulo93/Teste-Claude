@@ -198,6 +198,10 @@ class FloatingControls(private val svc: StudioService) {
         try { wm.removeView(r) } catch (_: Exception) {}
     }
 
+    fun toggle() {
+        if (root != null) setExpanded(!expanded)
+    }
+
     private fun setExpanded(on: Boolean) {
         expanded = on
         panel.visibility = if (on) View.VISIBLE else View.GONE

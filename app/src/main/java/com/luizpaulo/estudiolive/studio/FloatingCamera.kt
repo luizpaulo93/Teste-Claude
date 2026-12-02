@@ -307,7 +307,7 @@ class FloatingCamera(private val svc: StudioService) {
                     }
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (moved) apply(true) else showControls()
+                    if (moved) apply(true) else svc.controls.toggle()
                 }
                 MotionEvent.ACTION_CANCEL -> if (moved) apply(true)
             }
