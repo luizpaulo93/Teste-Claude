@@ -1001,14 +1001,36 @@ class StudioActivity : AppCompatActivity() {
         val kbps = EditText(this).apply { hint = "Qualidade (kbps)"; inputType = InputType.TYPE_CLASS_NUMBER; setText(Prefs.bitrateKbps(this@StudioActivity).toString()) }
         val server = EditText(this).apply { hint = "Servidor"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI; setText(Prefs.server(this@StudioActivity)) }
         val key = EditText(this).apply { hint = "Chave de transmissão do YouTube"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD; setText(Prefs.key(this@StudioActivity)) }
+        fun label(t: String) = TextView(this).apply { text = t; textSize = 13f; setTextColor(Color.parseColor("#9A9DA6")); setPadding(0, dp(14), 0, dp(4)) }
+        fun group(labels: List<String>, sel: Int): Pair<MaterialButtonToggleGroup, List<Int>> {
+            val g = MaterialButtonToggleGroup(this).apply { isSingleSelection = true; isSelectionRequired = true }
+            val ids = labels.map { t ->
+                val b = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)
+                b.id = View.generateViewId(); b.text = t; b.isAllCaps = false
+                g.addView(b, LinearLayout.LayoutParams(0, -2, 1f)); b.id
+            }
+            g.check(ids[sel.coerceIn(0, ids.size - 1)])
+            return g to ids
+        }
+        val recResList = listOf(720, 1080, 1440)
+        val (recRes, recResIds) = group(listOf("720p", "1080p", "1440p"), recResList.indexOf(Prefs.recRes(this)).coerceAtLeast(1))
+        val (recQ, recQIds) = group(listOf("Leve", "Equilibrado", "Máxima"), Prefs.recQuality(this))
+
+        box.addView(label("Gravação — resolução"))
+        box.addView(recRes)
+        box.addView(label("Gravação — tamanho do arquivo"))
+        box.addView(recQ)
+        box.addView(label("Transmissão (YouTube)"))
         box.addView(res)
         box.addView(kbps)
         box.addView(server)
         box.addView(key)
-        MaterialAlertDialogBuilder(this).setTitle("Transmissão").setView(box)
+        MaterialAlertDialogBuilder(this).setTitle("Ajustes").setView(android.widget.ScrollView(this).apply { addView(box) })
             .setPositiveButton("Salvar") { _, _ ->
                 val r = if (res.checkedButtonId == b1080.id) 1080 else 720
                 Prefs.setResolution(this, r)
+                Prefs.setRecRes(this, recResList[recResIds.indexOf(recRes.checkedButtonId).coerceAtLeast(0)])
+                Prefs.setRecQuality(this, recQIds.indexOf(recQ.checkedButtonId).coerceAtLeast(0))
                 Prefs.setBitrateKbps(this, kbps.text.toString().toIntOrNull()?.coerceIn(500, 20000) ?: 4500)
                 Prefs.setServer(this, server.text.toString().trim().ifEmpty { "rtmp://a.rtmp.youtube.com/live2" })
                 Prefs.setKey(this, key.text.toString().trim())

@@ -80,6 +80,7 @@ class RtmpOutput(
 
     override fun onSample(s: Sample) {
         if (!live) return
+        if (s.video && s.rec) return
         synchronized(this) {
             if (!headers) {
                 if (!s.video || !s.key) return
@@ -161,10 +162,11 @@ class Mp4Output(private val ctx: Context, private val engine: Engine) : MediaSin
     @Synchronized
     override fun onSample(s: Sample) {
         if (stopped) return
+        if (s.video && !s.rec) return
         val m = muxer ?: return
         if (!started) {
             if (!s.video || !s.key) return
-            val vf = engine.videoFormat ?: return
+            val vf = engine.recFormat ?: return
             val af = engine.audioFormat ?: return
             vTrack = m.addTrack(vf)
             aTrack = m.addTrack(af)
@@ -181,7 +183,7 @@ class Mp4Output(private val ctx: Context, private val engine: Engine) : MediaSin
         }
     }
 
-    fun statusText() = "REC  ${formatTime(SystemClock.elapsedRealtime() - since)}"
+    fun statusText() = "REC  ${formatTime(SystemClock.elapsedRealtime() - since)}  ·  ${engine.recLabel}"
 
     @Synchronized
     fun close() {

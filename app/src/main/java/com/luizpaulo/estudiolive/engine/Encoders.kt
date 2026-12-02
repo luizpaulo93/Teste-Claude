@@ -2,6 +2,8 @@ package com.luizpaulo.estudiolive.engine
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.os.Build
 import android.media.MediaFormat
 import android.os.Bundle
 import android.os.Handler
@@ -9,7 +11,8 @@ import android.os.HandlerThread
 import android.view.Surface
 import java.nio.ByteOrder
 
-class Sample(val video: Boolean, val data: ByteArray, val ptsUs: Long, val key: Boolean)
+/** rec = vídeo do codificador da gravação (o da transmissão tem rec = false). */
+class Sample(val video: Boolean, val data: ByteArray, val ptsUs: Long, val key: Boolean, val rec: Boolean = false)
 
 interface MediaSink {
     fun onSample(s: Sample)
@@ -19,52 +22,78 @@ class VideoEncoder(
     width: Int, height: Int, bitrate: Int, fps: Int, iFrameSeconds: Int,
     private val onFormat: (MediaFormat) -> Unit,
     private val onSample: (Sample) -> Unit,
+    private val mime: String = MIME,
+    cbr: Boolean = true,
+    codecName: String? = null,
+    private val rec: Boolean = false,
 ) {
     private val thread = HandlerThread("venc").apply { start() }
-    private val codec = MediaCodec.createEncoderByType(MIME)
+    private val codec = if (codecName != null) MediaCodec.createByCodecName(codecName) else MediaCodec.createEncoderByType(mime)
     val inputSurface: Surface
     @Volatile private var released = false
 
-    init {
-        val f = MediaFormat.createVideoFormat(MIME, width, height)
+    private val callback = object : MediaCodec.Callback() {
+        override fun onInputBufferAvailable(c: MediaCodec, index: Int) {}
+
+        override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            if (released) return
+            try {
+                val b = c.getOutputBuffer(index)
+                if (b != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                    b.position(info.offset)
+                    b.limit(info.offset + info.size)
+                    val d = ByteArray(info.size)
+                    b.get(d)
+                    val key = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                    onSample(Sample(true, d, info.presentationTimeUs, key, rec))
+                }
+                c.releaseOutputBuffer(index, false)
+            } catch (_: Exception) {
+            }
+        }
+
+        override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {}
+
+        override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {
+            onFormat(format)
+        }
+    }
+
+    private fun format(width: Int, height: Int, bitrate: Int, fps: Int, iFrameSeconds: Int, cbr: Boolean, profile: Boolean): MediaFormat {
+        val f = MediaFormat.createVideoFormat(mime, width, height)
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
         f.setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
         f.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
         f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameSeconds)
         try {
-            val caps = codec.codecInfo.getCapabilitiesForType(MIME).encoderCapabilities
-            if (caps.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)) {
-                f.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            val caps = codec.codecInfo.getCapabilitiesForType(mime)
+            val enc = caps.encoderCapabilities
+            // Transmissão: taxa constante (estável na internet). Gravação: taxa variável
+            // (gasta pouco quando a tela está parada e mais quando há movimento).
+            val mode = if (cbr) MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR else MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+            if (enc.isBitrateModeSupported(mode)) f.setInteger(MediaFormat.KEY_BITRATE_MODE, mode)
+            if (profile && mime == MIME) {
+                val high = caps.profileLevels.filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh }.maxByOrNull { it.level }
+                if (high != null) {
+                    f.setInteger(MediaFormat.KEY_PROFILE, high.profile)
+                    f.setInteger(MediaFormat.KEY_LEVEL, high.level)
+                }
             }
         } catch (_: Exception) {
         }
-        codec.setCallback(object : MediaCodec.Callback() {
-            override fun onInputBufferAvailable(c: MediaCodec, index: Int) {}
+        return f
+    }
 
-            override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                if (released) return
-                try {
-                    val b = c.getOutputBuffer(index)
-                    if (b != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                        b.position(info.offset)
-                        b.limit(info.offset + info.size)
-                        val d = ByteArray(info.size)
-                        b.get(d)
-                        val key = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                        onSample(Sample(true, d, info.presentationTimeUs, key))
-                    }
-                    c.releaseOutputBuffer(index, false)
-                } catch (_: Exception) {
-                }
-            }
-
-            override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {}
-
-            override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {
-                onFormat(format)
-            }
-        }, Handler(thread.looper))
-        codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+    init {
+        codec.setCallback(callback, Handler(thread.looper))
+        try {
+            codec.configure(format(width, height, bitrate, fps, iFrameSeconds, cbr, rec), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } catch (e: Exception) {
+            // Alguns aparelhos recusam o perfil "High": tenta de novo sem ele.
+            codec.reset()
+            setCallbackAgain()
+            codec.configure(format(width, height, bitrate, fps, iFrameSeconds, cbr, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
         inputSurface = codec.createInputSurface()
         codec.start()
     }
@@ -85,8 +114,24 @@ class VideoEncoder(
         thread.quitSafely()
     }
 
+    private fun setCallbackAgain() = codec.setCallback(callback, Handler(thread.looper))
+
     companion object {
         const val MIME = "video/avc"
+        const val HEVC = "video/hevc"
+
+        /** Nome do codificador de hardware que suporta o formato e o tamanho, ou nulo. */
+        fun hardwareEncoder(mime: String, w: Int, h: Int): String? = try {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
+                info.isEncoder &&
+                    info.supportedTypes.any { it.equals(mime, true) } &&
+                    (if (Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated
+                     else !info.name.startsWith("OMX.google.") && !info.name.startsWith("c2.android.")) &&
+                    info.getCapabilitiesForType(mime).videoCapabilities.isSizeSupported(w, h)
+            }?.name
+        } catch (e: Exception) {
+            null
+        }
     }
 }
 

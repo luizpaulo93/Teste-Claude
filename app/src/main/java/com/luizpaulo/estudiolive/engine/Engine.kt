@@ -52,7 +52,6 @@ class Engine(private val ctx: Context) {
     private val previews = HashMap<String, Preview>()
     /** Camada mostrada sozinha na janelinha flutuante (a webcam). Nulo = cena inteira. */
     @Volatile var floatLayerId: String? = null
-    private var encSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     @Volatile private var running = true
 
     val audio = AudioMixer(ctx)
@@ -61,7 +60,6 @@ class Engine(private val ctx: Context) {
     /** No modo "um único app": falso quando o app compartilhado sai da frente. */
     @Volatile var screenVisible = true
 
-    private var videoEnc: VideoEncoder? = null
     private var audioEnc: AudioEncoder? = null
     @Volatile var videoFormat: MediaFormat? = null
     @Volatile var audioFormat: MediaFormat? = null
@@ -93,7 +91,7 @@ class Engine(private val ctx: Context) {
         audio.wantSystem = Prefs.sysAudio(ctx)
     }
 
-    val isEncoding get() = videoEnc != null
+    val isEncoding get() = streamOut != null || recOut != null
 
     fun setResolution(h: Int) {
         if (isEncoding) return
@@ -138,7 +136,8 @@ class Engine(private val ctx: Context) {
         d.getRealMetrics(dm)
         val w = dm.widthPixels
         val h = dm.heightPixels
-        val scale = min(1f, 1920f / max(w, h))
+        // Captura em até 2560 px no lado maior: texto e traços mais nítidos.
+        val scale = min(1f, 2560f / max(w, h))
         return ((w * scale).toInt() and 1.inv()) to ((h * scale).toInt() and 1.inv())
     }
 
@@ -236,14 +235,15 @@ class Engine(private val ctx: Context) {
             if (s is LocalCameraSource) s.watchdog(now)
         }
         val layers = program
-        if (encSurface != EGL14.EGL_NO_SURFACE) {
-            egl.makeCurrent(encSurface)
-            GLES20.glViewport(0, 0, canvasW, canvasH)
+        for (out in arrayOf(streamOut, recOut)) {
+            if (out == null || out.surface == EGL14.EGL_NO_SURFACE) continue
+            egl.makeCurrent(out.surface)
+            GLES20.glViewport(0, 0, out.w, out.h)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            drawScene(layers, false, canvasW.toFloat(), canvasH.toFloat())
-            egl.setTime(encSurface, now)
-            egl.swap(encSurface)
+            drawScene(layers, false, out.w.toFloat(), out.h.toFloat())
+            egl.setTime(out.surface, now)
+            egl.swap(out.surface)
         }
         for ((key, p) in previews) {
             if (p.w <= 0 || p.h <= 0) continue
@@ -402,54 +402,60 @@ class Engine(private val ctx: Context) {
     }
 
     // ---------- Codificação e saídas ----------
+    // Transmissão e gravação têm codificadores de vídeo separados:
+    //  - transmissão: H.264, taxa constante, resolução da transmissão (o que o YouTube aceita)
+    //  - gravação: HEVC (H.265) quando o aparelho tem, taxa variável e resolução maior,
+    //    para texto nítido com arquivo pequeno.
+
+    private class VOut(val enc: VideoEncoder, val w: Int, val h: Int, val label: String) {
+        @Volatile var surface: EGLSurface = EGL14.EGL_NO_SURFACE
+    }
+
+    @Volatile private var streamOut: VOut? = null
+    @Volatile private var recOut: VOut? = null
+    @Volatile var recFormat: MediaFormat? = null
+    val recLabel get() = recOut?.label ?: ""
 
     fun requestKeyFrame() {
-        videoEnc?.requestKeyFrame()
+        streamOut?.enc?.requestKeyFrame()
     }
 
-    @Synchronized
-    private fun addSink(s: MediaSink) {
-        sinks.add(s)
-        if (videoEnc == null) startEncoders() else requestKeyFrame()
-    }
-
-    @Synchronized
-    private fun removeSink(s: MediaSink) {
-        sinks.remove(s)
-        if (sinks.isEmpty()) stopEncoders()
-    }
-
-    private fun startEncoders() {
-        val kbps = Prefs.bitrateKbps(ctx)
-        val ve = VideoEncoder(canvasW, canvasH, kbps * 1000, FPS, 2,
-            onFormat = { videoFormat = it }, onSample = { dispatch(it) })
-        videoEnc = ve
+    private fun ensureAudio() {
+        if (audioEnc != null) return
         val ae = AudioEncoder(onFormat = { audioFormat = it }, onSample = { dispatch(it) })
         audioEnc = ae
         audio.encoder = ae
+    }
+
+    private fun releaseAudioIfIdle() {
+        if (streamOut != null || recOut != null) return
+        audio.encoder = null
+        audioEnc?.release()
+        audioEnc = null
+        audioFormat = null
+    }
+
+    private fun attach(out: VOut) {
         val latch = CountDownLatch(1)
         gl.post {
-            try { encSurface = egl.window(ve.inputSurface) } catch (e: Exception) { Log.e(TAG, "enc surface", e) }
+            try { out.surface = egl.window(out.enc.inputSurface) } catch (e: Exception) { Log.e(TAG, "enc surface", e) }
             latch.countDown()
         }
         latch.await(2, TimeUnit.SECONDS)
     }
 
-    private fun stopEncoders() {
-        audio.encoder = null
+    private fun detach(out: VOut) {
         val latch = CountDownLatch(1)
         gl.post {
-            if (encSurface != EGL14.EGL_NO_SURFACE) {
+            if (out.surface != EGL14.EGL_NO_SURFACE) {
                 egl.makeCurrent(pbuffer)
-                egl.destroy(encSurface)
-                encSurface = EGL14.EGL_NO_SURFACE
+                egl.destroy(out.surface)
+                out.surface = EGL14.EGL_NO_SURFACE
             }
             latch.countDown()
         }
         latch.await(2, TimeUnit.SECONDS)
-        videoEnc?.release(); videoEnc = null
-        audioEnc?.release(); audioEnc = null
-        videoFormat = null; audioFormat = null
+        out.enc.release()
     }
 
     private fun dispatch(s: Sample) {
@@ -458,39 +464,94 @@ class Engine(private val ctx: Context) {
         }
     }
 
-    fun startStream(server: String, key: String) {
-        if (rtmp != null) return
-        val r = RtmpOutput(this, server, key, Prefs.bitrateKbps(ctx))
-        rtmp = r
-        r.start()
-        addSink(r)
+    /** Codificador da gravação: HEVC de hardware se houver, senão H.264 (perfil High). */
+    private fun createRecEncoder(): VOut {
+        val level = Prefs.recQuality(ctx).coerceIn(0, 2)
+        val mult = floatArrayOf(0.6f, 1f, 1.8f)[level]
+        val wanted = Prefs.recRes(ctx)
+        for (h in listOf(wanted, 1080, 720).filter { it <= wanted }.distinct()) {
+            val w = h * 16 / 9
+            val hevcKbps = when { h >= 1440 -> 7000; h >= 1080 -> 4500; else -> 2500 }
+            val hevc = VideoEncoder.hardwareEncoder(VideoEncoder.HEVC, w, h)
+            if (hevc != null) {
+                try {
+                    val enc = VideoEncoder(w, h, (hevcKbps * mult * 1000).toInt(), FPS, 3,
+                        onFormat = { recFormat = it }, onSample = { dispatch(it) },
+                        mime = VideoEncoder.HEVC, cbr = false, codecName = hevc, rec = true)
+                    return VOut(enc, w, h, "HEVC ${h}p")
+                } catch (e: Exception) {
+                    Log.e(TAG, "hevc", e)
+                }
+            }
+            val avc = VideoEncoder.hardwareEncoder(VideoEncoder.MIME, w, h) ?: if (h <= 1080) null else continue
+            try {
+                val enc = VideoEncoder(w, h, (hevcKbps * 1.6f * mult * 1000).toInt(), FPS, 3,
+                    onFormat = { recFormat = it }, onSample = { dispatch(it) },
+                    mime = VideoEncoder.MIME, cbr = false, codecName = avc, rec = true)
+                return VOut(enc, w, h, "H.264 ${h}p")
+            } catch (e: Exception) {
+                Log.e(TAG, "avc", e)
+            }
+        }
+        throw IllegalStateException("Sem codificador de vídeo")
     }
 
+    @Synchronized
+    fun startStream(server: String, key: String) {
+        if (rtmp != null) return
+        ensureAudio()
+        val kbps = Prefs.bitrateKbps(ctx)
+        val enc = VideoEncoder(canvasW, canvasH, kbps * 1000, FPS, 2,
+            onFormat = { videoFormat = it }, onSample = { dispatch(it) })
+        val out = VOut(enc, canvasW, canvasH, "H.264 ${canvasH}p")
+        attach(out)
+        streamOut = out
+        val r = RtmpOutput(this, server, key, kbps)
+        rtmp = r
+        sinks.add(r)
+        r.start()
+    }
+
+    @Synchronized
     fun stopStream() {
         val r = rtmp ?: return
         rtmp = null
+        sinks.remove(r)
         r.stop()
-        removeSink(r)
+        streamOut?.let { streamOut = null; detach(it) }
+        videoFormat = null
+        releaseAudioIfIdle()
     }
 
+    @Synchronized
     fun startRecording(): Boolean {
         if (recorder != null) return true
         return try {
             val m = Mp4Output(ctx, this)
             m.open()
+            ensureAudio()
+            val out = createRecEncoder()
+            attach(out)
+            recOut = out
             recorder = m
-            addSink(m)
+            sinks.add(m)
             true
         } catch (e: Exception) {
-            Log.e(TAG, "rec", e); false
+            Log.e(TAG, "rec", e)
+            releaseAudioIfIdle()
+            false
         }
     }
 
+    @Synchronized
     fun stopRecording() {
         val m = recorder ?: return
         recorder = null
-        removeSink(m)
+        sinks.remove(m)
+        recOut?.let { recOut = null; detach(it) }
+        recFormat = null
         m.close()
+        releaseAudioIfIdle()
     }
 
     fun statusText(): String? {

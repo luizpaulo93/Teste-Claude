@@ -20,6 +20,12 @@ object Prefs {
     private fun p(c: Context) = c.getSharedPreferences("settings", Context.MODE_PRIVATE)
     fun resolution(c: Context) = p(c).getInt("res", 720)
     fun setResolution(c: Context, v: Int) = p(c).edit().putInt("res", v).apply()
+    /** Resolução da gravação (altura): 720, 1080 ou 1440. */
+    fun recRes(c: Context) = p(c).getInt("recres", 1080)
+    fun setRecRes(c: Context, v: Int) = p(c).edit().putInt("recres", v).apply()
+    /** Tamanho do arquivo: 0 = leve, 1 = equilibrado, 2 = máxima qualidade. */
+    fun recQuality(c: Context) = p(c).getInt("recq", 1)
+    fun setRecQuality(c: Context, v: Int) = p(c).edit().putInt("recq", v).apply()
     fun bitrateKbps(c: Context) = p(c).getInt("kbps", 4500)
     fun setBitrateKbps(c: Context, v: Int) = p(c).edit().putInt("kbps", v).apply()
     fun server(c: Context) = p(c).getString("server", "rtmp://a.rtmp.youtube.com/live2")!!
