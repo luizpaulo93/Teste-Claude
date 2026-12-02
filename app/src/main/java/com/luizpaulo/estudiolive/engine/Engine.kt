@@ -228,7 +228,7 @@ class Engine(private val ctx: Context) {
         GLES20.glClearColor(0f, 0f, 0f, 0f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glDisable(GLES20.GL_BLEND)
-        renderer.draw(s.isOes, s.texId, 0f, 0f, 1f, 1f, tmpM, s.texMatrix, s.pack, 1f, 1f, 1f, 1f)
+        renderer.draw(s.isOes, s.texId, 0f, 0f, 1f, 1f, tmpM, s.texMatrix, s.pack, 1f, 1f, 1f, 1f, key = keyFor(l))
         val k = 0.6f + l.blur.coerceIn(0f, 1f) * 3.2f
         for (r in floatArrayOf(1f, 2.5f, 4.5f)) {
             blurPass(a[1], b, r * k, 0f)
@@ -239,6 +239,22 @@ class Engine(private val ctx: Context) {
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
         renderer.draw(false, a[1], x, y, w, h, identM, identM, 0, o, o, o, o, rx, ry)
+    }
+
+    private val keyBuf = FloatArray(5)
+
+    /** Parâmetros do chroma key da camada (ou nulo se desligado). */
+    private fun keyFor(l: Layer): FloatArray? {
+        if (!l.chroma) return null
+        val r = ((l.keyColor shr 16) and 0xff) / 255f
+        val g = ((l.keyColor shr 8) and 0xff) / 255f
+        val b = (l.keyColor and 0xff) / 255f
+        keyBuf[0] = -0.1687f * r - 0.3313f * g + 0.5f * b
+        keyBuf[1] = 0.5f * r - 0.4187f * g - 0.0813f * b
+        keyBuf[2] = 0.05f + l.keySim.coerceIn(0f, 1f) * 0.60f // mesma faixa do OBS (padrão ≈ 0,38)
+        keyBuf[3] = 0.01f + l.keySmooth.coerceIn(0f, 1f) * 0.20f
+        keyBuf[4] = l.keySpill.coerceIn(0f, 1f)
+        return keyBuf
     }
 
     /** Desenha uma camada com animação de entrada/saída e desfoque, se houver. */
@@ -268,7 +284,7 @@ class Engine(private val ctx: Context) {
         layerMatrix(l, s)
         val (rx, ry) = roundFor(l)
         if (l.blur > 0.01f) drawBlurred(l, s, x, y, w, h, o, rx, ry)
-        else renderer.draw(s.isOes, s.texId, x, y, w, h, tmpM, s.texMatrix, s.pack, o, o, o, o, rx, ry)
+        else renderer.draw(s.isOes, s.texId, x, y, w, h, tmpM, s.texMatrix, s.pack, o, o, o, o, rx, ry, keyFor(l))
     }
 
     private var lastProgram: List<Layer>? = null
@@ -458,7 +474,7 @@ class Engine(private val ctx: Context) {
         } else {
             layerMatrix(l, s)
             val (rx, ry) = roundFor(l)
-            renderer.draw(s.isOes, s.texId, 0f, 0f, 1f, 1f, tmpM, s.texMatrix, s.pack, 1f, 1f, 1f, 1f, rx, ry)
+            renderer.draw(s.isOes, s.texId, 0f, 0f, 1f, 1f, tmpM, s.texMatrix, s.pack, 1f, 1f, 1f, 1f, rx, ry, keyFor(l))
         }
         GLES20.glDisable(GLES20.GL_BLEND)
     }

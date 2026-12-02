@@ -131,6 +131,8 @@ class Renderer {
         val uST = GLES20.glGetUniformLocation(id, "uST")
         val uPack = GLES20.glGetUniformLocation(id, "uPack")
         val uRound = GLES20.glGetUniformLocation(id, "uRound")
+        val uKey = GLES20.glGetUniformLocation(id, "uKey")
+        val uSpill = GLES20.glGetUniformLocation(id, "uSpill")
         val uTint = GLES20.glGetUniformLocation(id, "uTint")
         val uTex = GLES20.glGetUniformLocation(id, "uTex")
     }
@@ -148,7 +150,7 @@ class Renderer {
 
     /** layerM: giro/corte/espelho da camada; stM: matriz da textura; pack: transparência empacotada (câmera sem fundo). */
     fun draw(isOes: Boolean, tex: Int, x: Float, y: Float, w: Float, h: Float, layerM: FloatArray, stM: FloatArray, pack: Int, r: Float, g: Float, b: Float, a: Float,
-             roundX: Float = 0f, roundY: Float = 0f) {
+             roundX: Float = 0f, roundY: Float = 0f, key: FloatArray? = null) {
         val p = if (isOes) oes else tex2d
         GLES20.glUseProgram(p.id)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -159,6 +161,13 @@ class Renderer {
         GLES20.glUniformMatrix4fv(p.uST, 1, false, stM, 0)
         GLES20.glUniform1f(p.uPack, pack.toFloat())
         GLES20.glUniform3f(p.uRound, roundX.coerceAtMost(0.5f), roundY.coerceAtMost(0.5f), if (roundX > 0f && roundY > 0f) 1f else 0f)
+        if (key != null) {
+            GLES20.glUniform4f(p.uKey, key[0], key[1], key[2], key[3])
+            GLES20.glUniform1f(p.uSpill, key[4])
+        } else {
+            GLES20.glUniform4f(p.uKey, 0f, 0f, 0f, -1f)
+            GLES20.glUniform1f(p.uSpill, 0f)
+        }
         GLES20.glUniform4f(p.uTint, r, g, b, a)
         GLES20.glEnableVertexAttribArray(p.aPos)
         GLES20.glVertexAttribPointer(p.aPos, 2, GLES20.GL_FLOAT, false, 8, quad)
@@ -193,9 +202,23 @@ float roundMask() {
   vec2 d = max(abs(vUv - 0.5) - (0.5 - uRound.xy), 0.0) / uRound.xy;
   return 1.0 - smoothstep(0.88, 1.0, length(d));
 }
+uniform vec4 uKey;      // xy = cor-chave em CbCr, z = sensibilidade, w = suavidade (w < 0: desligado)
+uniform float uSpill;
+vec4 chromaKey(vec4 c) {
+  if (uKey.w < 0.0) return c;
+  vec3 rgb = c.a > 0.001 ? c.rgb / c.a : c.rgb;
+  vec2 cc = vec2(-0.1687 * rgb.r - 0.3313 * rgb.g + 0.5 * rgb.b, 0.5 * rgb.r - 0.4187 * rgb.g - 0.0813 * rgb.b);
+  float d = distance(cc, uKey.xy);
+  float a = smoothstep(uKey.z, uKey.z + uKey.w, d);
+  // tira o "reflexo" da cor-chave nas bordas (cabelo, contornos)
+  float near = 1.0 - smoothstep(uKey.z, uKey.z + uKey.w + 0.18, d);
+  float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
+  rgb = mix(rgb, vec3(luma), near * uSpill);
+  return vec4(rgb * a * c.a, a * c.a);
+}
 void main() {
   vec2 c = (uLayerM * vec4(vUv, 0.0, 1.0)).xy;
-  if (uPack < 0.5) { gl_FragColor = texture2D(uTex, (uST * vec4(c, 0.0, 1.0)).xy) * uTint * roundMask(); return; }
+  if (uPack < 0.5) { gl_FragColor = chromaKey(texture2D(uTex, (uST * vec4(c, 0.0, 1.0)).xy)) * uTint * roundMask(); return; }
   c = clamp(c, 0.003, 0.997);
   vec2 cu; vec2 au;
   if (uPack < 1.5) { cu = vec2(c.x, 0.5 + 0.5 * c.y); au = vec2(c.x, 0.5 * c.y); }
@@ -220,7 +243,21 @@ float roundMask() {
   vec2 d = max(abs(vUv - 0.5) - (0.5 - uRound.xy), 0.0) / uRound.xy;
   return 1.0 - smoothstep(0.88, 1.0, length(d));
 }
-void main() { gl_FragColor = texture2D(uTex, (uST * uLayerM * vec4(vUv, 0.0, 1.0)).xy) * uTint * roundMask(); }
+uniform vec4 uKey;      // xy = cor-chave em CbCr, z = sensibilidade, w = suavidade (w < 0: desligado)
+uniform float uSpill;
+vec4 chromaKey(vec4 c) {
+  if (uKey.w < 0.0) return c;
+  vec3 rgb = c.a > 0.001 ? c.rgb / c.a : c.rgb;
+  vec2 cc = vec2(-0.1687 * rgb.r - 0.3313 * rgb.g + 0.5 * rgb.b, 0.5 * rgb.r - 0.4187 * rgb.g - 0.0813 * rgb.b);
+  float d = distance(cc, uKey.xy);
+  float a = smoothstep(uKey.z, uKey.z + uKey.w, d);
+  // tira o "reflexo" da cor-chave nas bordas (cabelo, contornos)
+  float near = 1.0 - smoothstep(uKey.z, uKey.z + uKey.w + 0.18, d);
+  float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
+  rgb = mix(rgb, vec3(luma), near * uSpill);
+  return vec4(rgb * a * c.a, a * c.a);
+}
+void main() { gl_FragColor = chromaKey(texture2D(uTex, (uST * uLayerM * vec4(vUv, 0.0, 1.0)).xy)) * uTint * roundMask(); }
 """
     }
 }

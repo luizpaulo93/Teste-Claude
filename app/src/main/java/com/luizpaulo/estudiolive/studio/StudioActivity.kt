@@ -747,6 +747,8 @@ class StudioActivity : AppCompatActivity() {
             else -> {}
         }
         if (l.temp) act("▶ Mostrar") { Studio.show(l) }
+        if (l.type == SourceType.VIDEO || l.type == SourceType.IMAGE || l.type == SourceType.LOCAL_CAMERA || l.type == SourceType.REMOTE_CAMERA)
+            act(if (l.chroma) "Chroma ✓" else "Chroma key") { chromaDialog(l) }
         act("Aparição") { appearDialog(l) }
         act("Cantos") {
             val steps = listOf(0f, 0.08f, 0.18f, 0.5f)
@@ -856,7 +858,7 @@ class StudioActivity : AppCompatActivity() {
     private fun addSourceMenu() {
         val items = arrayOf(
             "Tela do tablet", "Câmera do celular", "Câmera do tablet",
-            "Fundo: imagem ou vídeo", "Vídeo (abertura / encerramento)", "Imagem ou overlay (PNG)",
+            "Fundo: imagem ou vídeo", "Vídeo (abertura / encerramento)", "Vídeo overlay (chroma key)", "Imagem ou overlay (PNG)",
             "Texto", "Nome na tela", "Cronômetro", "Contagem rápida (temporária)",
             "Legendas automáticas", "Cor de fundo",
         )
@@ -866,14 +868,15 @@ class StudioActivity : AppCompatActivity() {
                 1 -> remoteDialog(null)
                 2 -> localCameraDialog()
                 3 -> { pendingMediaBg = true; mediaPicker.launch(arrayOf("image/*", "video/*")) }
-                4 -> { pendingMediaBg = false; mediaPicker.launch(arrayOf("video/*")) }
-                5 -> imagePicker.launch(arrayOf("image/*"))
-                6 -> textDialog(null)
-                7 -> lowerThirdDialog(null)
-                8 -> timerDialog(null, quick = false)
-                9 -> timerDialog(null, quick = true)
-                10 -> captionsDialog(null)
-                11 -> colorDialog()
+                4 -> { pendingMediaBg = false; pendingChroma = false; mediaPicker.launch(arrayOf("video/*")) }
+                5 -> { pendingMediaBg = false; pendingChroma = true; mediaPicker.launch(arrayOf("video/*", "image/*")) }
+                6 -> imagePicker.launch(arrayOf("image/*"))
+                7 -> textDialog(null)
+                8 -> lowerThirdDialog(null)
+                9 -> timerDialog(null, quick = false)
+                10 -> timerDialog(null, quick = true)
+                11 -> captionsDialog(null)
+                12 -> colorDialog()
             }
         }.show()
     }
@@ -881,6 +884,7 @@ class StudioActivity : AppCompatActivity() {
     // ---------- Vídeo, cronômetro, nome na tela, legendas ----------
 
     private var pendingMediaBg = false
+    private var pendingChroma = false
     private val mediaPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) addMedia(uri, pendingMediaBg)
     }
@@ -888,6 +892,16 @@ class StudioActivity : AppCompatActivity() {
     private fun addMedia(uri: Uri, asBackground: Boolean) {
         try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
         val mime = contentResolver.getType(uri) ?: ""
+        if (pendingChroma) {
+            // Overlay com chroma key: por cima de tudo, ocupando a cena; o verde vira transparente.
+            pendingChroma = false
+            val l = if (mime.startsWith("video"))
+                Layer(type = SourceType.VIDEO, name = "Overlay (chroma)", param = uri.toString(), loop = true, restart = false, chroma = true)
+            else Layer(type = SourceType.IMAGE, name = "Overlay (chroma)", param = uri.toString(), chroma = true)
+            Studio.addLayer(l)
+            chromaDialog(l)
+            return
+        }
         if (mime.startsWith("video")) {
             if (asBackground) {
                 Studio.addLayer(Layer(type = SourceType.VIDEO, name = "Fundo em vídeo", param = uri.toString(), loop = true, restart = false, volume = 0f), atBottom = true)
@@ -1094,6 +1108,51 @@ class StudioActivity : AppCompatActivity() {
                 it.copy(loop = loop.isChecked, restart = restart.isChecked, onEnd = if (next.isChecked && !loop.isChecked) "next" else "", volume = vol.progress / 100f)
             }
         }
+    }
+
+    /** Chroma key: escolhe a cor a remover e ajusta, vendo o resultado na hora. */
+    private fun chromaDialog(l: Layer) {
+        val box = vbox()
+        val on = switch("Chroma key ligado", true)
+        val key = ColorRef(l.keyColor)
+        val keyBtn = colorButton("Cor removida", key)
+        fun live(f: (Layer) -> Layer) = Studio.updateLayer(l.id, save = false, notify = false, f = f)
+        live { it.copy(chroma = true) }
+        val presets = LinearLayout(this)
+        for ((name, c) in listOf("Verde puro" to 0xFF00FF00.toInt(), "Verde chroma" to 0xFF00B140.toInt(), "Azul" to 0xFF0047BB.toInt())) {
+            presets.addView(MaterialButton(this, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
+                text = name; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                setOnClickListener { key.value = c; keyBtn.text = "Cor removida  ${hex(c)}"; live { it.copy(keyColor = c) } }
+            })
+        }
+        // O botão de cor abre o seletor; ao escolher, aplica na hora
+        keyBtn.setOnClickListener { pickColor("Cor removida", key.value) { c -> key.value = c; live { it.copy(keyColor = c) }; keyBtn.text = "Cor removida  ${hex(c)}" } }
+        fun slider(title: String, value: Float, set: (Layer, Float) -> Layer): List<View> {
+            val sb = SeekBar(this).apply {
+                max = 100; progress = (value * 100).toInt()
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(s: SeekBar, p: Int, u: Boolean) { if (u) live { set(it, p / 100f) } }
+                    override fun onStartTrackingTouch(s: SeekBar) {}
+                    override fun onStopTrackingTouch(s: SeekBar) {}
+                })
+            }
+            return listOf(label(title), sb)
+        }
+        box.addView(on)
+        box.addView(keyBtn)
+        box.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(presets) })
+        slider("Sensibilidade (quanto da cor é removida)", l.keySim) { it, v -> it.copy(keySim = v) }.forEach { box.addView(it) }
+        slider("Suavidade da borda", l.keySmooth) { it, v -> it.copy(keySmooth = v) }.forEach { box.addView(it) }
+        slider("Remover reflexo da cor", l.keySpill) { it, v -> it.copy(keySpill = v) }.forEach { box.addView(it) }
+        on.setOnCheckedChangeListener { _, c -> live { it.copy(chroma = c) } }
+        box.addView(TextView(this).apply {
+            text = "Dica: deixe esta camada por cima (Para frente). O que estiver nas camadas de baixo — tela, webcam — aparece onde era verde."
+            textSize = 12f; setTextColor(Color.parseColor("#9A9DA6")); setPadding(0, dp(10), 0, 0)
+        })
+        MaterialAlertDialogBuilder(this).setTitle("Chroma key").setView(android.widget.ScrollView(this).apply { addView(box) })
+            .setPositiveButton("OK") { _, _ -> Studio.save() }
+            .setOnCancelListener { Studio.save() }
+            .show()
     }
 
     /** Transforma qualquer camada em elemento temporário (aparece, fica e some). */

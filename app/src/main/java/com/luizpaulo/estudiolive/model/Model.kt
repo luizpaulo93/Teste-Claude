@@ -62,6 +62,15 @@ data class Layer(
     /** down = contagem regressiva, up = cronômetro, clock = hora atual. */
     val timerMode: String = "down",
     val timerSecs: Int = 5 * 3600 + 30 * 60,
+    // ---- chroma key (remove uma cor: o que está atrás aparece) ----
+    val chroma: Boolean = false,
+    val keyColor: Int = 0xFF00FF00.toInt(),
+    /** Sensibilidade (quanto de cor parecida é removida), 0..1. */
+    val keySim: Float = 0.55f,
+    /** Suavidade da borda, 0..1. */
+    val keySmooth: Float = 0.3f,
+    /** Remoção do reflexo da cor nas bordas, 0..1. */
+    val keySpill: Float = 0.6f,
 ) {
     val hasCrop get() = cropL > 0f || cropT > 0f || cropR > 0f || cropB > 0f
 
@@ -93,6 +102,8 @@ data class Layer(
         .put("blur", blur.toDouble())
         .put("loop", loop).put("restart", restart).put("onEnd", onEnd).put("volume", volume.toDouble())
         .put("timerMode", timerMode).put("timerSecs", timerSecs)
+        .put("chroma", chroma).put("keyColor", keyColor).put("keySim", keySim.toDouble())
+        .put("keySmooth", keySmooth.toDouble()).put("keySpill", keySpill.toDouble())
 
     companion object {
         fun fromJson(o: JSONObject) = Layer(
@@ -134,6 +145,11 @@ data class Layer(
             volume = o.optDouble("volume", 1.0).toFloat(),
             timerMode = o.optString("timerMode", "down"),
             timerSecs = o.optInt("timerSecs", 5 * 3600 + 30 * 60),
+            chroma = o.optBoolean("chroma", false),
+            keyColor = o.optInt("keyColor", 0xFF00FF00.toInt()),
+            keySim = o.optDouble("keySim", 0.55).toFloat(),
+            keySmooth = o.optDouble("keySmooth", 0.3).toFloat(),
+            keySpill = o.optDouble("keySpill", 0.6).toFloat(),
         )
     }
 }
