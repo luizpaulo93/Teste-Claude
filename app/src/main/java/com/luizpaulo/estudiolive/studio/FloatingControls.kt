@@ -37,6 +37,7 @@ class FloatingControls(private val svc: StudioService) {
     private lateinit var panel: LinearLayout
     private lateinit var status: TextView
     private lateinit var scenes: LinearLayout
+    private lateinit var quick: LinearLayout
     private lateinit var btnRec: ImageButton
     private lateinit var btnLive: ImageButton
     private lateinit var btnCam: ImageButton
@@ -154,6 +155,12 @@ class FloatingControls(private val svc: StudioService) {
             isHorizontalScrollBarEnabled = false
             addView(scenes)
         }, LinearLayout.LayoutParams(dp(260), -2))
+        // Atalhos: elementos temporários, cronômetro e legendas
+        quick = LinearLayout(svc).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0) }
+        panel.addView(HorizontalScrollView(svc).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(quick)
+        }, LinearLayout.LayoutParams(dp(260), -2))
 
         val row = LinearLayout(svc).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0) }
         fun icon(res: Int, tint: Boolean, desc: String, click: () -> Unit) = ImageButton(svc).apply {
@@ -212,7 +219,37 @@ class FloatingControls(private val svc: StudioService) {
         layoutWindow()
     }
 
+    private fun chip(text: String, on: Boolean, click: () -> Unit) = TextView(svc).apply {
+        this.text = text
+        textSize = 13f
+        setTextColor(if (on) Color.BLACK else Color.WHITE)
+        background = GradientDrawable().apply {
+            cornerRadius = dp(16).toFloat()
+            setColor(if (on) Color.parseColor("#FFD54F") else Color.parseColor("#3A2A2D"))
+            setStroke(dp(1), Color.parseColor("#66FF6B6E"))
+        }
+        setPadding(dp(12), dp(7), dp(12), dp(7))
+        setOnClickListener { click(); ui.postDelayed({ fillScenes() }, 150) }
+    }
+
+    private fun fillQuick() {
+        quick.removeAllViews()
+        val lp = { LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) } }
+        for (g in Studio.groups()) quick.addView(chip("▶ $g", false) { Studio.trigger(g) }, lp())
+        val timer = Studio.current().layers.firstOrNull {
+            it.type == com.luizpaulo.estudiolive.model.SourceType.TIMER && !it.temp && it.timerMode != "clock"
+        }
+        if (timer != null) {
+            val running = com.luizpaulo.estudiolive.engine.Timers.isRunning(timer.id)
+            quick.addView(chip(if (running) "⏸ Tempo" else "▶ Tempo", running) { com.luizpaulo.estudiolive.engine.Timers.toggle(timer.id) }, lp())
+            quick.addView(chip("↺ Tempo", false) { com.luizpaulo.estudiolive.engine.Timers.reset(timer.id) }, lp())
+        }
+        val cc = com.luizpaulo.estudiolive.engine.Captions.enabled
+        quick.addView(chip("CC Legendas", cc) { svc.setCaptions(!cc) }, lp())
+    }
+
     private fun fillScenes() {
+        fillQuick()
         scenes.removeAllViews()
         Studio.scenes.forEachIndexed { i, sc ->
             val sel = i == Studio.currentIndex

@@ -5,6 +5,10 @@ import android.graphics.BitmapFactory
 import android.widget.ImageView
 import androidx.activity.result.IntentSenderRequest
 import com.google.android.gms.auth.api.identity.Identity
+import com.luizpaulo.estudiolive.engine.Captions
+import com.luizpaulo.estudiolive.engine.Fonts
+import com.luizpaulo.estudiolive.engine.MediaAudio
+import com.luizpaulo.estudiolive.engine.Timers
 import kotlin.concurrent.thread
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
@@ -658,6 +662,15 @@ class StudioActivity : AppCompatActivity() {
             setOnClickListener { addSourceMenu() }
         })
         body.addView(header)
+        val groups = Studio.groups()
+        if (groups.isNotEmpty()) {
+            val row = LinearLayout(this)
+            for (g in groups) row.addView(MaterialButton(this).apply {
+                text = "▶ $g"; isAllCaps = false; textSize = 13f
+                setOnClickListener { Studio.trigger(g) }
+            }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
+            body.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row); setPadding(0, dp(6), 0, 0) })
+        }
 
         val layers = Studio.current().layers.asReversed()
         if (layers.isEmpty()) {
@@ -691,7 +704,8 @@ class StudioActivity : AppCompatActivity() {
         }
     }
 
-    private fun label(l: Layer): String = when (l.type) {
+    private fun label(l: Layer): String = (if (l.temp) "⏱ " else "") + when (l.type) {
+        SourceType.TIMER -> l.name + "  " + Timers.text(l)
         SourceType.REMOTE_CAMERA -> l.name + if (RemoteStatus.connected[l.param] == true) "" else "  (aguardando)"
         else -> l.name
     }
@@ -721,6 +735,19 @@ class StudioActivity : AppCompatActivity() {
         act("Para trás") { Studio.moveLayerTo(l.id, top = false) }
         act("Subir") { Studio.moveLayer(l.id, 1) }
         act("Descer") { Studio.moveLayer(l.id, -1) }
+        when (l.type) {
+            SourceType.TIMER -> {
+                act(if (Timers.isRunning(l.id)) "⏸ Pausar" else "▶ Iniciar") { Timers.toggle(l.id); fillSources() }
+                act("Zerar") { Timers.reset(l.id); fillSources() }
+                act("Editar") { timerDialog(l, l.temp) }
+            }
+            SourceType.LOWER_THIRD -> act("Editar") { lowerThirdDialog(l) }
+            SourceType.CAPTIONS -> act("Estilo") { captionsDialog(l) }
+            SourceType.VIDEO -> act("Vídeo") { videoDialog(l) }
+            else -> {}
+        }
+        if (l.temp) act("▶ Mostrar") { Studio.show(l) }
+        act("Aparição") { appearDialog(l) }
         act("Cantos") {
             val steps = listOf(0f, 0.08f, 0.18f, 0.5f)
             val i = steps.indexOfFirst { kotlin.math.abs(it - l.corner) < 0.01f }
@@ -750,6 +777,21 @@ class StudioActivity : AppCompatActivity() {
             })
         }, LinearLayout.LayoutParams(0, -2, 1f))
         box.addView(op)
+
+        // Desfoque / foco da camada
+        val bl = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, 0, dp(4)) }
+        bl.addView(TextView(this).apply { text = "Desfoque"; setTextColor(Color.parseColor("#9A9DA6")); textSize = 13f })
+        bl.addView(SeekBar(this).apply {
+            max = 100; progress = (l.blur * 100).toInt()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar, p: Int, u: Boolean) {
+                    if (u) Studio.updateLayer(l.id, save = false, notify = false) { it.copy(blur = p / 100f) }
+                }
+                override fun onStartTrackingTouch(s: SeekBar) {}
+                override fun onStopTrackingTouch(s: SeekBar) { Studio.save() }
+            })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        box.addView(bl)
 
         // Ajuste fino: setas movem pouco a pouco; controle de tamanho mantém a proporção.
         val fine = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), 0, 0, dp(4)) }
@@ -812,17 +854,269 @@ class StudioActivity : AppCompatActivity() {
         else floatArrayOf(0.62f, 0.6f, 0.35f, 0.35f)
 
     private fun addSourceMenu() {
-        val items = arrayOf("Tela do tablet", "Câmera do celular", "Câmera do tablet", "Imagem ou overlay (PNG)", "Texto", "Cor de fundo")
-        MaterialAlertDialogBuilder(this).setTitle("Adicionar fonte").setItems(items) { _, w ->
+        val items = arrayOf(
+            "Tela do tablet", "Câmera do celular", "Câmera do tablet",
+            "Fundo: imagem ou vídeo", "Vídeo (abertura / encerramento)", "Imagem ou overlay (PNG)",
+            "Texto", "Nome na tela", "Cronômetro", "Contagem rápida (temporária)",
+            "Legendas automáticas", "Cor de fundo",
+        )
+        MaterialAlertDialogBuilder(this).setTitle("Adicionar").setItems(items) { _, w ->
             when (w) {
                 0 -> addScreen()
                 1 -> remoteDialog(null)
                 2 -> localCameraDialog()
-                3 -> imagePicker.launch(arrayOf("image/*"))
-                4 -> textDialog(null)
-                5 -> colorDialog()
+                3 -> { pendingMediaBg = true; mediaPicker.launch(arrayOf("image/*", "video/*")) }
+                4 -> { pendingMediaBg = false; mediaPicker.launch(arrayOf("video/*")) }
+                5 -> imagePicker.launch(arrayOf("image/*"))
+                6 -> textDialog(null)
+                7 -> lowerThirdDialog(null)
+                8 -> timerDialog(null, quick = false)
+                9 -> timerDialog(null, quick = true)
+                10 -> captionsDialog(null)
+                11 -> colorDialog()
             }
         }.show()
+    }
+
+    // ---------- Vídeo, cronômetro, nome na tela, legendas ----------
+
+    private var pendingMediaBg = false
+    private val mediaPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) addMedia(uri, pendingMediaBg)
+    }
+
+    private fun addMedia(uri: Uri, asBackground: Boolean) {
+        try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+        val mime = contentResolver.getType(uri) ?: ""
+        if (mime.startsWith("video")) {
+            if (asBackground) {
+                Studio.addLayer(Layer(type = SourceType.VIDEO, name = "Fundo em vídeo", param = uri.toString(), loop = true, restart = false, volume = 0f), atBottom = true)
+            } else {
+                val l = Layer(type = SourceType.VIDEO, name = "Vídeo", param = uri.toString(), loop = false, restart = true)
+                Studio.addLayer(l)
+                videoDialog(l)
+            }
+        } else if (asBackground) {
+            Studio.addLayer(Layer(type = SourceType.IMAGE, name = "Fundo em imagem", param = uri.toString()), atBottom = true)
+        } else {
+            addImage(uri)
+        }
+    }
+
+    private val anims = listOf("left" to "Da esquerda", "right" to "Da direita", "up" to "De baixo", "fade" to "Aparecer", "zoom" to "Zoom")
+
+    private fun spinnerOf(items: List<String>, sel: Int) = Spinner(this).apply {
+        adapter = ArrayAdapter(this@StudioActivity, android.R.layout.simple_spinner_dropdown_item, items)
+        setSelection(sel.coerceIn(0, maxOf(0, items.size - 1)))
+    }
+
+    private fun fontSpinner(sel: String) = spinnerOf(Fonts.all.map { it.label }, Fonts.all.indexOfFirst { it.key == sel })
+
+    private class ColorRef(var value: Int)
+
+    private fun colorButton(title: String, ref: ColorRef) = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+        isAllCaps = false
+        fun upd() {
+            text = "$title  ${hex(ref.value)}"
+            val dot = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(ref.value); setStroke(dp(1), Color.GRAY); setSize(dp(18), dp(18))
+            }
+            setCompoundDrawablesRelativeWithIntrinsicBounds(dot, null, null, null)
+            compoundDrawablePadding = dp(8)
+        }
+        upd()
+        setOnClickListener { pickColor(title, ref.value) { c -> ref.value = c; upd() } }
+    }
+
+    private fun switch(t: String, on: Boolean) = MaterialSwitch(this).apply { text = t; isChecked = on }
+
+    private fun dialog(title: String, box: LinearLayout, ok: () -> Unit) {
+        MaterialAlertDialogBuilder(this).setTitle(title).setView(android.widget.ScrollView(this).apply { addView(box) })
+            .setPositiveButton("OK") { _, _ -> ok() }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
+    private fun vbox() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(4), dp(22), 0) }
+
+    private fun parseTime(t: String): Int? {
+        val parts = t.trim().split(":").map { it.trim().toIntOrNull() ?: return null }
+        return when (parts.size) {
+            1 -> parts[0] * 60 // só minutos
+            2 -> parts[0] * 60 + parts[1]
+            3 -> parts[0] * 3600 + parts[1] * 60 + parts[2]
+            else -> null
+        }
+    }
+
+    private fun fmtTime(s: Int) = if (s >= 3600) "%d:%02d:%02d".format(s / 3600, (s / 60) % 60, s % 60) else "%02d:%02d".format(s / 60, s % 60)
+
+    /** Cronômetro (ENEM, regressivo, progressivo ou relógio). quick = contagem rápida temporária. */
+    private fun timerDialog(existing: Layer?, quick: Boolean) {
+        val isQuick = existing?.temp ?: quick
+        val box = vbox()
+        val modes = listOf("down" to "Regressivo", "up" to "Cronômetro", "clock" to "Relógio")
+        val (mode, modeIds) = group(modes.map { it.second }, modes.indexOfFirst { it.first == (existing?.timerMode ?: "down") }.coerceAtLeast(0))
+        val time = EditText(this).apply {
+            hint = "Tempo (ex.: 5:30:00, 10:00 ou 45)"
+            setText(fmtTime(existing?.timerSecs ?: if (isQuick) 60 else 5 * 3600 + 30 * 60))
+        }
+        val presets = LinearLayout(this)
+        val presetList = if (isQuick) listOf(10, 30, 60, 120, 300, 600) else listOf(300, 600, 1800, 3600, 5 * 3600, 5 * 3600 + 30 * 60)
+        for (p in presetList) presets.addView(MaterialButton(this, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
+            text = if (p < 60) "${p}s" else if (p < 3600) "${p / 60} min" else fmtTime(p); isAllCaps = false; minWidth = 0; minimumWidth = 0
+            setOnClickListener { time.setText(fmtTime(p)) }
+        })
+        val labelField = EditText(this).apply { hint = "Rótulo (opcional, ex.: ENEM 2026)"; setText(existing?.text ?: if (isQuick) "" else "TEMPO DE PROVA") }
+        val font = fontSpinner(existing?.font ?: "orbitron")
+        val color = ColorRef(existing?.color ?: Color.WHITE)
+        val accent = ColorRef(existing?.accent ?: Color.parseColor("#FF4D4F"))
+        val outline = switch("Contorno", existing?.outline ?: false)
+        val glow = switch("Brilho (neon)", existing?.glow ?: true)
+        val shortcut = EditText(this).apply { hint = "Atalho (ex.: Contagem)"; setText(existing?.group ?: "Contagem") }
+
+        if (!isQuick) { box.addView(label("Modo")); box.addView(mode) }
+        box.addView(label("Tempo")); box.addView(time)
+        box.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(presets) })
+        box.addView(labelField); box.addView(label("Fonte")); box.addView(font)
+        box.addView(colorButton("Cor", color)); box.addView(colorButton("Destaque", accent))
+        box.addView(outline); box.addView(glow)
+        if (isQuick) {
+            box.addView(label("Atalho na bolinha")); box.addView(shortcut)
+            box.addView(TextView(this).apply {
+                text = "Ao disparar, entra na tela, conta até zero e sai sozinho."
+                textSize = 12f; setTextColor(Color.parseColor("#9A9DA6"))
+            })
+        }
+        dialog(if (isQuick) "Contagem rápida" else "Cronômetro", box) {
+            val secs = parseTime(time.text.toString())?.coerceIn(1, 24 * 3600) ?: 60
+            val m = if (isQuick) "down" else modes[modeIds.indexOf(mode.checkedButtonId).coerceAtLeast(0)].first
+            val f = Fonts.all[font.selectedItemPosition].key
+            val g = shortcut.text.toString().trim().ifEmpty { "Contagem" }
+            if (existing == null) {
+                val l = if (isQuick) Layer(type = SourceType.TIMER, name = "Contagem ${fmtTime(secs)}", timerMode = "down", timerSecs = secs,
+                    text = labelField.text.toString(), font = f, color = color.value, accent = accent.value, outline = outline.isChecked, glow = glow.isChecked,
+                    x = 0.72f, y = 0.04f, w = 0.25f, h = 0.14f, temp = true, anim = "zoom", group = g, fill = false)
+                else Layer(type = SourceType.TIMER, name = "Cronômetro", timerMode = m, timerSecs = secs,
+                    text = labelField.text.toString(), font = f, color = color.value, accent = accent.value, outline = outline.isChecked, glow = glow.isChecked,
+                    x = 0.2f, y = 0.32f, w = 0.6f, h = 0.36f, fill = false)
+                Studio.addLayer(l)
+            } else {
+                Studio.updateLayer(existing.id) {
+                    it.copy(timerMode = m, timerSecs = secs, text = labelField.text.toString(), font = f, color = color.value, accent = accent.value,
+                        outline = outline.isChecked, glow = glow.isChecked, group = if (it.temp) g else it.group,
+                        name = if (it.temp) "Contagem ${fmtTime(secs)}" else it.name)
+                }
+            }
+        }
+    }
+
+    /** Nome na tela (nome + cargo), entra com animação e sai sozinho. */
+    private fun lowerThirdDialog(existing: Layer?) {
+        val box = vbox()
+        val name = EditText(this).apply { hint = "Nome"; setText(existing?.text ?: "") }
+        val sub = EditText(this).apply { hint = "Cargo ou assunto (opcional)"; setText(existing?.sub ?: "") }
+        val font = fontSpinner(existing?.font ?: "poppinsx")
+        val color = ColorRef(existing?.color ?: Color.WHITE)
+        val accent = ColorRef(existing?.accent ?: Color.parseColor("#FF4D4F"))
+        val bg = switch("Fundo escuro", (existing?.bgColor ?: 0xCC111318.toInt()) != 0)
+        val dur = EditText(this).apply { hint = "Tempo na tela (s)"; inputType = InputType.TYPE_CLASS_NUMBER; setText(((existing?.duration ?: 6f).toInt()).toString()) }
+        val anim = spinnerOf(anims.map { it.second }, anims.indexOfFirst { it.first == (existing?.anim ?: "left") })
+        val shortcut = EditText(this).apply { hint = "Atalho (ex.: Nome)"; setText(existing?.group ?: "Nome") }
+        box.addView(name); box.addView(sub)
+        box.addView(label("Fonte")); box.addView(font)
+        box.addView(colorButton("Texto", color)); box.addView(colorButton("Destaque", accent)); box.addView(bg)
+        box.addView(label("Tempo na tela (segundos)")); box.addView(dur)
+        box.addView(label("Animação")); box.addView(anim)
+        box.addView(label("Atalho na bolinha")); box.addView(shortcut)
+        dialog("Nome na tela", box) {
+            val n = name.text.toString().trim()
+            if (n.isEmpty()) return@dialog
+            val f = Fonts.all[font.selectedItemPosition].key
+            val b = if (bg.isChecked) 0xCC111318.toInt() else 0
+            val d = dur.text.toString().toFloatOrNull()?.coerceIn(0f, 600f) ?: 6f
+            val a = anims[anim.selectedItemPosition].first
+            val g = shortcut.text.toString().trim().ifEmpty { "Nome" }
+            if (existing == null) {
+                Studio.addLayer(Layer(type = SourceType.LOWER_THIRD, name = "Nome: $n", text = n, sub = sub.text.toString().trim(), font = f,
+                    color = color.value, accent = accent.value, bgColor = b, x = 0.04f, y = 0.74f, w = 0.42f, h = 0.13f,
+                    temp = true, duration = d, anim = a, group = g, fill = false))
+            } else {
+                Studio.updateLayer(existing.id) {
+                    it.copy(name = "Nome: $n", text = n, sub = sub.text.toString().trim(), font = f, color = color.value, accent = accent.value,
+                        bgColor = b, duration = d, anim = a, group = g)
+                }
+            }
+        }
+    }
+
+    /** Estilo das legendas automáticas. */
+    private fun captionsDialog(existing: Layer?) {
+        val box = vbox()
+        val font = fontSpinner(existing?.font ?: "poppinss")
+        val sizes = listOf(44f to "Pequena", 56f to "Média", 72f to "Grande")
+        val (size, sizeIds) = group(sizes.map { it.second }, sizes.indexOfFirst { it.first == (existing?.textSize ?: 56f) }.coerceAtLeast(1))
+        val color = ColorRef(existing?.color ?: Color.WHITE)
+        val bg = switch("Fundo escuro atrás do texto", (existing?.bgColor ?: 0xB3000000.toInt()) != 0)
+        val outline = switch("Contorno", existing?.outline ?: false)
+        box.addView(label("Fonte")); box.addView(font)
+        box.addView(label("Tamanho")); box.addView(size)
+        box.addView(colorButton("Cor", color)); box.addView(bg); box.addView(outline)
+        box.addView(TextView(this).apply {
+            text = "As legendas são criadas enquanto você fala (reconhecimento de voz do Android). " +
+                "Na gravação, um arquivo .srt é salvo em Documentos/EstudioLive."
+            textSize = 12f; setTextColor(Color.parseColor("#9A9DA6")); setPadding(0, dp(10), 0, 0)
+        })
+        dialog("Legendas automáticas", box) {
+            val f = Fonts.all[font.selectedItemPosition].key
+            val ts = sizes[sizeIds.indexOf(size.checkedButtonId).coerceAtLeast(0)].first
+            val b = if (bg.isChecked) 0xB3000000.toInt() else 0
+            if (existing == null) {
+                Studio.addLayer(Layer(type = SourceType.CAPTIONS, name = "Legendas", font = f, textSize = ts, color = color.value, bgColor = b,
+                    outline = outline.isChecked, x = 0.08f, y = 0.72f, w = 0.84f, h = 0.22f, fill = false))
+                StudioService.instance?.setCaptions(true)
+            } else {
+                Studio.updateLayer(existing.id) { it.copy(font = f, textSize = ts, color = color.value, bgColor = b, outline = outline.isChecked) }
+            }
+        }
+    }
+
+    /** Opções do vídeo: repetir, reiniciar, ir para a próxima cena, volume. */
+    private fun videoDialog(l: Layer) {
+        val box = vbox()
+        val loop = switch("Repetir (loop)", l.loop)
+        val restart = switch("Começar do início ao entrar na cena", l.restart)
+        val next = switch("Ao terminar, ir para a próxima cena", l.onEnd == "next")
+        val vol = SeekBar(this).apply { max = 100; progress = (l.volume * 100).toInt() }
+        box.addView(loop); box.addView(restart); box.addView(next)
+        box.addView(label("Volume do vídeo na gravação/live")); box.addView(vol)
+        dialog("Vídeo", box) {
+            Studio.updateLayer(l.id) {
+                it.copy(loop = loop.isChecked, restart = restart.isChecked, onEnd = if (next.isChecked && !loop.isChecked) "next" else "", volume = vol.progress / 100f)
+            }
+        }
+    }
+
+    /** Transforma qualquer camada em elemento temporário (aparece, fica e some). */
+    private fun appearDialog(l: Layer) {
+        val box = vbox()
+        val temp = switch("Elemento temporário (aparece pelo atalho e some)", l.temp)
+        val dur = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(l.duration.toInt().toString()) }
+        val anim = spinnerOf(anims.map { it.second }, anims.indexOfFirst { it.first == l.anim })
+        val shortcut = android.widget.AutoCompleteTextView(this).apply {
+            hint = "Atalho (ex.: Abertura)"; setText(l.group); threshold = 0
+            setAdapter(ArrayAdapter(this@StudioActivity, android.R.layout.simple_dropdown_item_1line, Studio.groups()))
+            setOnFocusChangeListener { _, f -> if (f) showDropDown() }
+        }
+        box.addView(temp)
+        box.addView(label("Tempo na tela (segundos — 0 = até tocar de novo)")); box.addView(dur)
+        box.addView(label("Animação")); box.addView(anim)
+        box.addView(label("Atalho na bolinha (vários elementos podem usar o mesmo)")); box.addView(shortcut)
+        dialog("Aparição", box) {
+            Studio.updateLayer(l.id) {
+                it.copy(temp = temp.isChecked, duration = dur.text.toString().toFloatOrNull()?.coerceIn(0f, 3600f) ?: 6f,
+                    anim = anims[anim.selectedItemPosition].first, group = shortcut.text.toString().trim())
+            }
+        }
     }
 
     private fun requestProjection(then: () -> Unit, failed: () -> Unit = {}) {
@@ -1137,8 +1431,21 @@ class StudioActivity : AppCompatActivity() {
         body.addView(sysMeter, LinearLayout.LayoutParams(-1, dp(6)).apply { topMargin = dp(10) })
         body.addView(volume(e.audio.sysGain) { e.audio.sysGain = it })
 
+        val capStatus = TextView(this).apply { textSize = 12f; setTextColor(Color.parseColor("#9A9DA6")) }
+        body.addView(MaterialSwitch(this).apply {
+            text = "Legendas automáticas"
+            isChecked = Prefs.captions(this@StudioActivity)
+            setOnCheckedChangeListener { _, on ->
+                StudioService.instance?.setCaptions(on)
+                if (on && Studio.allLayers().none { it.type == SourceType.CAPTIONS }) captionsDialog(null)
+            }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        body.addView(capStatus)
+        body.addView(title("Som dos vídeos"))
+        body.addView(volume(MediaAudio.masterGain) { MediaAudio.masterGain = it })
         val meters = object : Runnable {
             override fun run() {
+                capStatus.text = if (Captions.enabled) "Reconhecimento: ${Captions.status}" else ""
                 micMeter.progress = (e.audio.micLevel * 100).toInt()
                 sysMeter.progress = (e.audio.sysLevel * 100).toInt()
                 ui.postDelayed(this, 80)
