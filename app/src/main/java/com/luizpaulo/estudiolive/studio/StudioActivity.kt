@@ -367,7 +367,7 @@ class StudioActivity : AppCompatActivity() {
                     val nh = (it.h * f).coerceIn(0.05f, 3f)
                     val cx = it.x + it.w / 2
                     val cy = it.y + it.h / 2
-                    it.copy(x = cx - nw / 2, y = cy - nh / 2, w = nw, h = nh)
+                    capCam(it.copy(x = cx - nw / 2, y = cy - nh / 2, w = nw, h = nh))
                 }
                 moved = true
                 return true
@@ -463,7 +463,17 @@ class StudioActivity : AppCompatActivity() {
             7 -> x0 = minOf(s.x + dx, x1 - min)
             3 -> x1 = maxOf(s.x + s.w + dx, x0 + min)
         }
-        return s.copy(x = x0, y = y0, w = x1 - x0, h = y1 - y0)
+        return capCam(s.copy(x = x0, y = y0, w = x1 - x0, h = y1 - y0))
+    }
+
+    /** Câmeras nunca ficam maiores que a cena do estúdio e não saem dela. */
+    private fun capCam(l: Layer): Layer {
+        if (l.type != SourceType.REMOTE_CAMERA && l.type != SourceType.LOCAL_CAMERA) return l
+        if (l.w <= 0f || l.h <= 0f) return l
+        val k = minOf(1f, 1f / l.w, 1f / l.h)
+        val w = l.w * k
+        val h = l.h * k
+        return l.copy(w = w, h = h, x = l.x.coerceIn(0f, 1f - w), y = l.y.coerceIn(0f, 1f - h))
     }
 
     /** Corta a imagem pelas alças: a camada encolhe sem deformar o conteúdo. */
@@ -861,6 +871,10 @@ class StudioActivity : AppCompatActivity() {
     }
 
     private fun resize(l: Layer, f: Float) {
+        if (l.type == SourceType.REMOTE_CAMERA || l.type == SourceType.LOCAL_CAMERA) {
+            Studio.updateLayer(l.id) { val k = f; capCam(it.copy(x = it.x + it.w * (1 - k) / 2, y = it.y + it.h * (1 - k) / 2, w = it.w * k, h = it.h * k)) }
+            return
+        }
         Studio.updateLayer(l.id) {
             val nw = (it.w * f).coerceIn(0.05f, 1f)
             val nh = (it.h * f).coerceIn(0.05f, 1f)
