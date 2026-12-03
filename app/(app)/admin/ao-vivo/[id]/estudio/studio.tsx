@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  Pencil,
   ChevronDown,
   AppWindow,
   Eraser,
@@ -194,6 +195,7 @@ export function Studio({
   materials = [],
   chat,
   pdfPanel,
+  editPanel,
 }: {
   liveId: string;
   /** vídeo da live no YouTube (o que os alunos veem) */
@@ -206,6 +208,8 @@ export function Studio({
   chat?: { initial: LiveMessage[]; me: ProfileCard };
   /** quadro dos PDFs da live */
   pdfPanel?: React.ReactNode;
+  /** menu "Editar live": nome, quem pode assistir e PDFs */
+  editPanel?: React.ReactNode;
 }) {
   const router = useRouter();
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -364,6 +368,23 @@ export function Studio({
   // live no ar por outro aparelho ou outro app (YouTube, OBS…): este mostra a live de verdade, como os alunos veem.
   // Ao assumir ("Transmitir deste aparelho"), volta a mostrar a câmera e o microfone escolhidos aqui.
   const ytId = remote?.youtubeId || youtubeId;
+  /** menu "Editar live": fecha ao tocar fora dele */
+  const [editOpen, setEditOpen] = useState(false);
+  const editHead = useRef<HTMLButtonElement>(null);
+  const editBody = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!editOpen) return;
+    const away = (e: PointerEvent) => {
+      const t = e.target as Node | null;
+      if (!t || !document.body.contains(t)) return;
+      if ([editHead.current, editBody.current].some((el) => el?.contains(t))) return;
+      // janelas abertas pelo menu (escolher turmas, confirmar exclusão de PDF) não fecham o menu
+      if ((t as Element).closest?.('[role="dialog"],[role="alertdialog"]')) return;
+      setEditOpen(false);
+    };
+    document.addEventListener('pointerdown', away);
+    return () => document.removeEventListener('pointerdown', away);
+  }, [editOpen]);
   /** menu dos controles (celular/tablet): fecha ao tocar fora dele */
   const [ctlOpen, setCtlOpen] = useState(false);
   const ctlHead = useRef<HTMLButtonElement>(null);
@@ -3091,6 +3112,28 @@ export function Studio({
           </button>
         )}
 
+        {/* Editar live: nome, turmas/mentorias liberadas e PDFs (abre ao tocar, fecha ao tocar fora ou no cabeçalho) */}
+        {editPanel && !full && (
+          <div className="rounded-xl border border-line bg-surface">
+            <button
+              ref={editHead}
+              type="button"
+              onClick={() => setEditOpen((v) => !v)}
+              aria-expanded={editOpen}
+              className="flex w-full items-center gap-2.5 px-3.5 py-3 text-left"
+            >
+              <Pencil className="size-4 shrink-0 text-muted" />
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-semibold text-ink">Editar live</span>
+                <span className="block truncate text-[11px] text-muted">Nome, turmas ou mentoria liberadas e PDFs</span>
+              </span>
+              <ChevronDown className={cn('size-4 shrink-0 text-muted transition-transform', editOpen && 'rotate-180')} />
+            </button>
+            <div ref={editBody} className={cn('border-t border-line p-3.5', !editOpen && 'hidden')}>
+              {editPanel}
+            </div>
+          </div>
+        )}
         {/* Controles da live (celular/tablet): ficam num menu que abre ao tocar e fecha ao tocar fora ou no cabeçalho */}
         {mobile && !full && (
           <button

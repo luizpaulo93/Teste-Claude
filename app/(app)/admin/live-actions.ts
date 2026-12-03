@@ -709,3 +709,33 @@ export async function saveInkPrefs(prefs: InkPrefs) {
   );
   return { ok: true };
 }
+
+/**
+ * Edição rápida pelo Estúdio: nome da live e quem pode assistir (turmas, mentorias, alunos).
+ * Live que veio do YouTube só aparece para os alunos quando há público escolhido.
+ */
+export async function saveLiveBasics(fd: FormData): Promise<ActionResult> {
+  try {
+    await requireAdminAction();
+    const id = str(fd, 'id', 64);
+    if (!isDocId(id)) return { error: 'Inválido.' };
+    const title = str(fd, 'title', 160);
+    if (!title) return { error: 'Dê um nome à transmissão.' };
+    const audience = [...new Set(fd.getAll('audience').map(String))].filter((t) => /^(c|u|m|g|course):[^/]{1,200}$/.test(t)).slice(0, 200);
+    const space = audience.find((t) => /^[mg]:/.test(t)) ?? null;
+    const row = await sql.one<{ yt_channel: string; is_published: boolean }>(`select yt_channel, is_published from live_sessions where id = $1`, [id]);
+    if (!row) return { error: 'Live não encontrada.' };
+    const published = row.yt_channel ? audience.length > 0 : row.is_published;
+    await sql.exec(`update live_sessions set title = $2, audience = $3, space = $4, is_published = $5, updated_at = now() where id = $1`, [
+      id,
+      title,
+      audience,
+      space,
+      published,
+    ]);
+    refresh(id);
+    return { ok: true };
+  } catch (e) {
+    return fail(e);
+  }
+}

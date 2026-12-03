@@ -9,13 +9,15 @@ import type { LiveMessage, LiveSession } from '@/lib/types';
 import { isDocId } from '@/lib/utils';
 import { getAccount, oauthConfigured } from '@/lib/youtube';
 import { Studio } from './studio';
+import { LiveQuickEdit } from './live-quick-edit';
+import { liveAudienceOptions } from '../../options';
 
 export const metadata: Metadata = { title: 'Estúdio · Ao vivo' };
 
 export default async function StudioPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   if (!isDocId(id)) notFound();
-  const [live, acc] = await Promise.all([sql.one<LiveSession>(`select * from live_sessions where id = $1`, [id]), getAccount()]);
+  const [live, acc, { options }] = await Promise.all([sql.one<LiveSession>(`select * from live_sessions where id = $1`, [id]), getAccount(), liveAudienceOptions()]);
   if (!live) notFound();
   const viewer = await requireViewer();
   const messages = (await sql.query<LiveMessage>(`select * from live_messages where live_id = $1 order by created_at desc limit 80`, [id])).reverse();
@@ -32,9 +34,12 @@ export default async function StudioPage({ params }: { params: Promise<{ id: str
         youtubeId={live.youtube_id}
         live={live.status === 'live'}
         materials={live.materials ?? []}
-        pdfPanel={
-          <div className="space-y-2 rounded-xl border border-line bg-surface p-4">
-            <LiveMaterialsAdmin liveId={live.id} materials={live.materials ?? []} />
+        editPanel={
+          <div className="space-y-5">
+            <LiveQuickEdit id={live.id} title={live.title} audience={live.audience ?? []} options={options} fromYoutube={Boolean(live.yt_channel)} />
+            <div className="space-y-2 border-t border-line pt-4">
+              <LiveMaterialsAdmin liveId={live.id} materials={live.materials ?? []} />
+            </div>
           </div>
         }
         chat={{
