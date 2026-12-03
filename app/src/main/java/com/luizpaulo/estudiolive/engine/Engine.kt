@@ -241,7 +241,7 @@ class Engine(private val ctx: Context) {
     private val rectStart = HashMap<String, Long>()
     private val animRect = FloatArray(4)
 
-    private fun ease(t: Float): Float {
+    private fun easeIO(t: Float): Float {
         val k = t.coerceIn(0f, 1f)
         return if (k < 0.5f) 4f * k * k * k else 1f - (-2f * k + 2f).let { it * it * it } / 2f
     }
@@ -280,7 +280,7 @@ class Engine(private val ctx: Context) {
         val t = (now - fadeStart) / SCENE_FADE_NS.toFloat()
         if (t >= 1f) { fadeStart = 0L; return }
         val f = snap ?: return
-        val a = 1f - ease(t)
+        val a = 1f - easeIO(t)
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
         renderer.draw(false, f[1], 0f, 0f, 1f, 1f, identM, identM, 0, a, a, a, a)
@@ -309,7 +309,7 @@ class Engine(private val ctx: Context) {
                 rectAnim.remove(l.id)
                 cur[0] = a[4]; cur[1] = a[5]; cur[2] = a[6]; cur[3] = a[7]
             } else {
-                val e = ease(t)
+                val e = easeIO(t)
                 for (i in 0..3) cur[i] = a[i] + (a[4 + i] - a[i]) * e
             }
         }
