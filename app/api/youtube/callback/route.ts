@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { getViewer } from '@/lib/session';
-import { channelOf, exchangeCode, saveAccount, youtubeReason } from '@/lib/youtube';
+import { addChannel, channelOf, exchangeCode, youtubeReason } from '@/lib/youtube';
+import { syncYoutubeLives } from '@/lib/youtube-sync';
 
 /** Volta do Google: guarda a autorização (só no servidor) e o nome do canal. */
 export async function GET(req: NextRequest) {
@@ -20,13 +21,10 @@ export async function GET(req: NextRequest) {
     const redirect = new URL('/api/youtube/callback', req.url).toString();
     const tok = await exchangeCode(code, redirect);
     const ch = await channelOf(tok.access_token!);
-    await saveAccount({
-      ...(tok.refresh_token ? { refresh_token: tok.refresh_token } : {}),
-      access_token: tok.access_token,
-      expires_at: Date.now() + (tok.expires_in ?? 3600) * 1000,
-      ...ch,
-    });
-    return back('ok');
+    // primeiro canal = principal; outro canal da mesma conta entra na lista (as lives dele também aparecem)
+    const kind = await addChannel({ ...tok, access_token: tok.access_token! }, ch);
+    await syncYoutubeLives({ force: true }).catch(() => null);
+    return back(kind === 'main' ? 'ok' : 'canal2');
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     console.error('[youtube callback]', msg);

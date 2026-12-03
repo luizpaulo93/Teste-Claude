@@ -16,7 +16,8 @@ export async function GET(req: NextRequest) {
     response_type: 'code',
     scope: YT_SCOPE,
     access_type: 'offline',
-    prompt: 'consent',
+    // escolher a conta e o canal (canal 1 ou canal 2 da mesma conta Google)
+    prompt: 'consent select_account',
     include_granted_scopes: 'true',
     state,
   }).toString();

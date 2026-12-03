@@ -970,3 +970,11 @@ alter table students add column if not exists questoes boolean;
 -- ============================================================================
 alter table mentorias add column if not exists study_windows jsonb;
 alter table mentoria_cards add column if not exists late_from date;
+
+-- ============================================================================
+-- Versão 39: lives que vêm sozinhas do YouTube (qualquer canal conectado da conta).
+-- yt_channel: canal de onde a live veio (vazio = criada pela plataforma). Chegam escondidas dos alunos;
+-- o admin libera escolhendo turmas ou mentoria.
+-- ============================================================================
+alter table live_sessions add column if not exists yt_channel text not null default '';
+create index if not exists lives_youtube_idx on live_sessions (youtube_id);

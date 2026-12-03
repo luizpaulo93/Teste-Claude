@@ -1,4 +1,6 @@
 import { redirect } from 'next/navigation';
+import { after } from 'next/server';
+import { syncYoutubeLives } from '@/lib/youtube-sync';
 import { PdfOwnerProvider } from '@/components/pdf-owner';
 import { AppShell } from '@/components/shell/app-shell';
 import { AdminNav } from './admin/admin-nav';
@@ -16,6 +18,8 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   // uma vez por servidor: questões já cadastradas passam para a taxonomia de assuntos
   if (viewer.isMember || viewer.canQuestoes) await ensureTaxonomy();
 
+  // Lives dos canais do YouTube (agendou, entrou no ar, terminou): busca depois de responder, no máximo a cada 3 min
+  after(() => syncYoutubeLives().catch(() => null));
   // Tudo vem do cache ou da consulta única do usuário: nenhuma consulta extra por página
   const liveNow = (await visibleLives(viewer, ['live'])).length > 0;
   // Mentor: aviso de dúvidas da mentoria sem resposta

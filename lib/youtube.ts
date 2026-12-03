@@ -20,6 +20,19 @@ export interface YoutubeAccount {
   channel_title?: string;
   /** Chave HLS do YouTube Studio (modo sem conta conectada) */
   stream_key?: string;
+  /** outros canais conectados (ex.: canal 2 da mesma conta Google); o principal fica nos campos acima */
+  channels?: YoutubeChannel[];
+}
+
+/** Um canal conectado (cada canal do YouTube tem a sua autorização) */
+export interface YoutubeChannel {
+  channel_id: string;
+  channel_title: string;
+  refresh_token: string;
+  access_token?: string;
+  expires_at?: number;
+  /** principal: onde o Estúdio cria as lives */
+  main?: boolean;
 }
 
 // Tira espaços e aspas colados por engano junto com as chaves na Vercel
@@ -85,25 +98,91 @@ export async function exchangeCode(code: string, redirectUri: string) {
   return j;
 }
 
+async function refresh(refresh_token: string) {
+  const res = await fetch(TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: googleClientId(), client_secret: googleClientSecret(), refresh_token, grant_type: 'refresh_token' }),
+  });
+  const j = (await res.json().catch(() => ({}))) as { access_token?: string; expires_in?: number };
+  if (!res.ok || !j.access_token) throw new Error('A conexão com o YouTube expirou. Conecte a conta de novo.');
+  return { access_token: j.access_token, expires_at: Date.now() + (j.expires_in ?? 3600) * 1000 };
+}
+
 async function accessToken(): Promise<string> {
   const acc = await getAccount();
   if (!acc.refresh_token) throw new Error('Conecte a conta do YouTube primeiro.');
   if (acc.access_token && acc.expires_at && acc.expires_at > Date.now() + 60_000) return acc.access_token;
-  const res = await fetch(TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: googleClientId(),
-      client_secret: googleClientSecret(),
-      refresh_token: acc.refresh_token,
-      grant_type: 'refresh_token',
-    }),
-  });
-  const j = (await res.json()) as { access_token?: string; expires_in?: number };
-  if (!res.ok || !j.access_token) throw new Error('A conexão com o YouTube expirou. Conecte a conta de novo.');
-  await saveAccount({ access_token: j.access_token, expires_at: Date.now() + (j.expires_in ?? 3600) * 1000 });
-  return j.access_token;
+  const t = await refresh(acc.refresh_token);
+  await saveAccount(t);
+  return t.access_token;
 }
+
+/** Todos os canais conectados (o principal primeiro). */
+export async function listChannels(): Promise<YoutubeChannel[]> {
+  const acc = await getAccount();
+  const out: YoutubeChannel[] = [];
+  if (acc.refresh_token)
+    out.push({
+      channel_id: acc.channel_id ?? '',
+      channel_title: acc.channel_title || 'Seu canal',
+      refresh_token: acc.refresh_token,
+      access_token: acc.access_token,
+      expires_at: acc.expires_at,
+      main: true,
+    });
+  for (const c of acc.channels ?? []) if (c.refresh_token && !out.some((o) => o.channel_id === c.channel_id)) out.push({ ...c, main: false });
+  return out;
+}
+
+/** Token de acesso de um canal (renova quando vence e guarda no lugar certo). */
+export async function tokenFor(ch: YoutubeChannel): Promise<string> {
+  if (ch.main) return accessToken();
+  if (ch.access_token && ch.expires_at && ch.expires_at > Date.now() + 60_000) return ch.access_token;
+  const t = await refresh(ch.refresh_token);
+  const acc = await getAccount();
+  await saveAccount({ channels: (acc.channels ?? []).map((c) => (c.channel_id === ch.channel_id ? { ...c, ...t } : c)) });
+  return t.access_token;
+}
+
+/**
+ * Guarda a autorização de um canal. O primeiro conectado vira o principal (o Estúdio cria as lives nele);
+ * os outros (ex.: canal 2 da mesma conta) entram na lista e as lives deles também aparecem na plataforma.
+ */
+export async function addChannel(tok: { refresh_token?: string; access_token: string; expires_in?: number }, ch: { channel_id: string; channel_title: string }) {
+  const acc = await getAccount();
+  const t = { access_token: tok.access_token, expires_at: Date.now() + (tok.expires_in ?? 3600) * 1000 };
+  if (!acc.refresh_token || acc.channel_id === ch.channel_id) {
+    await saveAccount({ ...(tok.refresh_token ? { refresh_token: tok.refresh_token } : {}), ...t, ...ch });
+    return 'main' as const;
+  }
+  const others = (acc.channels ?? []).filter((c) => c.channel_id !== ch.channel_id);
+  const old = (acc.channels ?? []).find((c) => c.channel_id === ch.channel_id);
+  const refresh_token = tok.refresh_token || old?.refresh_token;
+  if (!refresh_token) throw new Error('token:sem-refresh:Conecte de novo e aceite todas as permissões.');
+  await saveAccount({ channels: [...others, { ...ch, refresh_token, ...t }] });
+  return 'extra' as const;
+}
+
+/** Tira um canal conectado (o principal: o próximo da lista vira principal). */
+export async function removeChannel(channelId: string) {
+  const acc = await getAccount();
+  const others = (acc.channels ?? []).filter((c) => c.channel_id !== channelId);
+  if (acc.channel_id === channelId || (!channelId && acc.refresh_token)) {
+    const [next, ...rest] = others;
+    await saveAccount({
+      refresh_token: next?.refresh_token ?? '',
+      access_token: next?.access_token ?? '',
+      expires_at: next?.expires_at,
+      channel_id: next?.channel_id ?? '',
+      channel_title: next?.channel_title ?? '',
+      channels: rest,
+    });
+  } else await saveAccount({ channels: others });
+}
+
+/** Chamada à API com o token de um canal específico. */
+export const ytAs = <T>(token: string, path: string) => yt<T>(path, { token });
 
 async function yt<T>(path: string, init: RequestInit & { token?: string } = {}): Promise<T> {
   const token = init.token ?? (await accessToken());

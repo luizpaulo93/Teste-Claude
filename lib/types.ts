@@ -372,6 +372,8 @@ export interface LiveSession {
   materials?: LessonMaterial[];
   /** aula em que a gravação foi salva */
   lesson_id?: string | null;
+  /** canal do YouTube de onde a live veio sozinha (vazio = criada pela plataforma) */
+  yt_channel?: string;
 }
 
 export interface LiveMessage extends AuthorInfo {

@@ -7,7 +7,8 @@ import { extractYoutubeId, isDocId } from '@/lib/utils';
 import type { LessonMaterial } from '@/lib/types';
 import { PACKED_RE, type PackedOps, type PackedStroke } from '@/lib/live/ink';
 import { claimLease, endStudio, setStageDevice, HOLDER_STALE_MS, patchScene, studioRow, type StudioResume, type StudioScene } from '@/lib/live-studio';
-import { createBroadcast, endBroadcast, getAccount, oauthConfigured, saveAccount, setIngest } from '@/lib/youtube';
+import { createBroadcast, endBroadcast, getAccount, oauthConfigured, removeChannel, setIngest } from '@/lib/youtube';
+import { syncYoutubeLives } from '@/lib/youtube-sync';
 
 function refresh(id?: string) {
   updateTag('lives');
@@ -47,6 +48,9 @@ export async function saveLive(fd: FormData): Promise<ActionResult> {
     } catch {
       /* sem PDFs */
     }
+    // live que veio do YouTube: só aparece para os alunos quando o admin escolhe turmas ou mentoria
+    const fromYoutube = id ? Boolean((await sql.one<{ yt_channel: string }>(`select yt_channel from live_sessions where id = $1`, [id]))?.yt_channel) : false;
+    const published = fromYoutube ? audience.length > 0 : bool(fd, 'is_published');
     const values = [
       title,
       str(fd, 'description', 2000),
@@ -57,7 +61,7 @@ export async function saveLive(fd: FormData): Promise<ActionResult> {
       starts.toISOString(),
       bool(fd, 'show_replay'),
       bool(fd, 'chat_enabled'),
-      bool(fd, 'is_published'),
+      published,
     ];
     if (id) {
       if (!isDocId(id)) return { error: 'Inválido.' };
@@ -317,12 +321,25 @@ export async function saveLiveAsLesson(id: string): Promise<ActionResult> {
 
 // ---------------- Estúdio: transmitir direto do app para o YouTube
 
-export async function disconnectYoutube(): Promise<ActionResult> {
+export async function disconnectYoutube(channelId = ''): Promise<ActionResult> {
   try {
     await requireAdminAction();
-    await saveAccount({ refresh_token: '', access_token: '', expires_at: undefined, channel_id: '', channel_title: '' });
+    await removeChannel(String(channelId ?? '').slice(0, 80));
     revalidatePath('/admin/ao-vivo');
     return { ok: true };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+/** Busca agora as lives dos canais conectados (sem esperar a busca automática). */
+export async function syncYoutubeNow(): Promise<ActionResult & { added?: number; updated?: number }> {
+  try {
+    await requireAdminAction();
+    const r = await syncYoutubeLives({ force: true });
+    if (r?.errors.length) return { error: r.errors.join(' · ') };
+    refresh();
+    return { ok: true, added: r?.added ?? 0, updated: r?.updated ?? 0 };
   } catch (e) {
     return fail(e);
   }

@@ -12,7 +12,7 @@ import { Badge, Button, Card, EmptyState, Field, Input, Select, Textarea, button
 import { ActionButton, Modal, SubmitButton, Switch } from '@/components/ui-client';
 import type { Course, LessonMaterial, LiveSession } from '@/lib/types';
 import { cn, formatDateTime } from '@/lib/utils';
-import { deleteLive, disconnectYoutube, saveLive, setLiveStatus } from '../live-actions';
+import { deleteLive, disconnectYoutube, saveLive, setLiveStatus, syncYoutubeNow } from '../live-actions';
 
 function toLocalInput(iso?: string) {
   const d = iso ? new Date(iso) : new Date(Date.now() + 3600_000);
@@ -28,6 +28,8 @@ function tzOffset() {
 export interface YoutubeState {
   oauth: boolean;
   channel: string;
+  /** canais conectados (o principal é onde o Estúdio cria as lives) */
+  channels: { id: string; title: string; main: boolean }[];
   notice?: string;
   /** endereço do site (para as URLs do tutorial) */
   origin: string;
@@ -82,16 +84,22 @@ export function LivesManager({
                       )}
                       {l.status === 'scheduled' && <Badge tone="brand">Agendada</Badge>}
                       {l.status === 'ended' && <Badge>Encerrada</Badge>}
-                      {!l.is_published && <Badge tone="warning">Oculta</Badge>}
+                      {l.yt_channel && (
+                        <Badge className="max-w-full truncate">YouTube · {yt.channels.find((c) => c.id === l.yt_channel)?.title ?? 'canal'}</Badge>
+                      )}
+                      {!l.is_published && <Badge tone="warning">{l.yt_channel ? 'Aguardando liberação' : 'Oculta'}</Badge>}
                       {!l.youtube_id && !yt.channel && <Badge tone="danger">Sem link do YouTube</Badge>}
                     </div>
                     <p className="mt-1.5 font-bold text-ink">{l.title}</p>
                     <p className="text-xs text-muted">
-                      {formatDateTime(l.starts_at)} · {audience(l)}
+                      {formatDateTime(l.starts_at)} · {l.yt_channel && !l.is_published ? 'ainda não liberada para os alunos' : audience(l)}
                     </p>
+                    {l.yt_channel && !l.is_published && (
+                      <p className="mt-1 text-xs text-warning">Veio do YouTube. Toque em editar e escolha as turmas ou a mentoria para liberar (e coloque os PDFs).</p>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {l.status !== 'ended' && (
+                    {l.status !== 'ended' && !l.yt_channel && (
                       <Link href={`/admin/ao-vivo/${l.id}/estudio`} className={buttonClass('primary', 'sm')}>
                         <Video className="size-3.5" /> Estúdio
                       </Link>
@@ -196,6 +204,12 @@ export function LiveForm({ live, options, onDone, now = false }: { live?: LiveSe
         <ImageUpload name="cover_url" defaultValue={live?.cover_url} folder="lives" aspect="aspect-[3/4] max-w-40" />
       </div>
       <FormPdfs initial={live?.materials ?? []} />
+      {live?.yt_channel && (
+        <p className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs text-ink-2">
+          Esta live veio do YouTube. Ela só aparece para os alunos das turmas ou mentorias que você escolher abaixo; sem escolher ninguém, fica
+          só aqui no admin.
+        </p>
+      )}
       <AudiencePicker
         options={options}
         initial={live?.audience?.length ? live.audience : live?.space ? [live.space] : live?.course_id ? [`course:${live.course_id}`] : []}
@@ -388,14 +402,50 @@ function YoutubeCard({ yt }: { yt: YoutubeState }) {
         <MonitorPlay className="size-4 text-red-500" /> YouTube
       </p>
       {yt.notice && <p className="rounded-xl bg-surface-2 p-3 text-xs text-ink-2">{yt.notice}</p>}
-      {yt.channel ? (
-        <div className="space-y-2">
-          <p className="flex items-center gap-2 text-sm text-ink">
-            <CheckCircle2 className="size-4 text-success" /> Conectado: <strong className="truncate">{yt.channel}</strong>
+      {yt.channels.length ? (
+        <div className="space-y-3">
+          <ul className="space-y-1.5">
+            {yt.channels.map((c) => (
+              <li key={c.id} className="flex items-center gap-2 rounded-lg border border-line p-2.5 text-sm">
+                <CheckCircle2 className="size-4 shrink-0 text-success" />
+                <span className="min-w-0 flex-1">
+                  <strong className="block truncate text-ink">{c.title}</strong>
+                  <span className="block text-[11px] text-muted">{c.main ? 'Principal: o Estúdio cria as lives aqui' : 'Lives deste canal aparecem aqui'}</span>
+                </span>
+                <ActionButton
+                  action={() => disconnectYoutube(c.id)}
+                  confirm={`Desconectar o canal ${c.title}?`}
+                  success="Canal desconectado"
+                  size="sm"
+                  variant="ghost"
+                  className="shrink-0 px-2 text-xs"
+                >
+                  Desconectar
+                </ActionButton>
+              </li>
+            ))}
+          </ul>
+          <p className="text-xs text-muted">
+            Toda live agendada ou no ar nesses canais aparece aqui sozinha (em até 3 minutos), escondida dos alunos até você escolher as turmas ou a
+            mentoria.
           </p>
-          <ActionButton action={disconnectYoutube} confirm="Desconectar a conta do YouTube?" success="Conta desconectada" size="sm" variant="ghost">
-            Desconectar
-          </ActionButton>
+          <div className="flex flex-wrap gap-2">
+            <ActionButton
+              action={async () => {
+                const r = await syncYoutubeNow();
+                return r.error ? { error: r.error } : undefined;
+              }}
+              success="Lives do YouTube atualizadas"
+              size="sm"
+              variant="secondary"
+            >
+              <RotateCcw className="size-3.5" /> Buscar lives agora
+            </ActionButton>
+            <a href="/api/youtube/connect" className={buttonClass('ghost', 'sm')}>
+              <Plus className="size-3.5" /> Conectar outro canal
+            </a>
+          </div>
+          <p className="text-[11px] text-muted">Para o canal 2: em “Conectar outro canal”, escolha a conta e depois o canal 2 na tela do Google.</p>
         </div>
       ) : (
         <a href="/api/youtube/connect" className={buttonClass('primary', 'md', 'w-full !bg-red-600 hover:!bg-red-700')}>
