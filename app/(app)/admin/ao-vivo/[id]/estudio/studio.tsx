@@ -1,7 +1,6 @@
 'use client';
 
 import {
-  Cast,
   Pencil,
   ChevronDown,
   AppWindow,
@@ -45,9 +44,6 @@ import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { claimStudio, pollStudio, rtcSend, setStudioScene, startStudio, stopStudio, getInk, inkOps, getInkPrefs, saveInkPrefs, setStage, studioCommand, studioScan, type StudioDevice } from '../../../live-actions';
 import { StudioLink, type LinkMsg } from '@/lib/live/studio-link';
-import { CastHost } from '@/lib/live/screen-cast';
-import { castAnswer, castPoll, endCast, startCast } from '../../../cast-actions';
-import QRCode from 'qrcode';
 import { InkLayer, newStrokeId, packOps, shapePoints, unpackOps, unpackStroke, type InkOps, type InkTool, type PackedOps, type ShapeKind, type Stroke } from '@/lib/live/ink';
 import { confirmDialog } from '@/components/confirm';
 import { toast } from '@/components/toast';
@@ -407,47 +403,6 @@ export function Studio({
     document.addEventListener('pointerdown', away);
     return () => document.removeEventListener('pointerdown', away);
   }, [ctlOpen]);
-  // ---- Transmitir na rede: a tela do Estúdio para aparelhos da mesma rede (sem YouTube, sem gravar)
-  const [cast, setCast] = useState<{ code: string; count: number } | null>(null);
-  const [castOpen, setCastOpen] = useState(false);
-  const [castBusy, setCastBusy] = useState(false);
-  const [castQr, setCastQr] = useState('');
-  const castHost = useRef<CastHost | null>(null);
-  const castUrl = cast && typeof window !== 'undefined' ? `${window.location.origin}/tela/${cast.code}` : '';
-  async function startNetCast() {
-    const c = canvasRef.current as (HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }) | null;
-    if (!c?.captureStream) return toast.error('Este navegador não consegue transmitir a tela. Use o Chrome.');
-    setCastBusy(true);
-    const r = await startCast(liveId).catch(() => ({ error: 'Sem conexão.' }) as { code?: string; error?: string });
-    setCastBusy(false);
-    if (!r.code) return toast.error(r.error ?? 'Não foi possível começar.');
-    const host = new CastHost(r.code, c.captureStream(30), castPoll, castAnswer);
-    host.onCount = (n) => setCast((v) => (v ? { ...v, count: n } : v));
-    host.start();
-    castHost.current = host;
-    setCast({ code: r.code, count: 0 });
-    setCastQr(await QRCode.toDataURL(`${window.location.origin}/tela/${r.code}`, { margin: 1, width: 448 }).catch(() => ''));
-    setCastOpen(true);
-  }
-  async function stopNetCast() {
-    const c = cast;
-    castHost.current?.stop();
-    castHost.current = null;
-    setCast(null);
-    setCastOpen(false);
-    if (c) await endCast(c.code).catch(() => null);
-    toast('Transmissão na rede finalizada');
-  }
-  // saiu do Estúdio: encerra a transmissão na rede
-  const castRef = useRef(cast);
-  castRef.current = cast;
-  useEffect(
-    () => () => {
-      castHost.current?.stop();
-      if (castRef.current) void endCast(castRef.current.code).catch(() => null);
-    },
-    [],
-  );
   const watchYt = !onAir && !armed && liveOn && Boolean(ytId) && !viewing;
   // só acompanhando (outro aparelho controla ou outro app transmite): câmera e microfone ficam desligados aqui;
   // ligam ao tocar em "Transmitir deste aparelho" (armed)
@@ -3345,7 +3300,7 @@ export function Studio({
               {busy ? <Spinner /> : <Radio className="size-4" />} Transmitir deste aparelho
             </button>
             <button type="button" onClick={() => void endLive()} disabled={busy} className={buttonClass('secondary', 'lg')} aria-label="Encerrar a live">
-              <Square className="size-3.5 fill-current text-red-500" /> Encerrar
+              <CircleStop className="size-4" />
             </button>
           </div>
         ) : (
@@ -3364,16 +3319,6 @@ export function Studio({
             {busy ? <Spinner /> : <Radio className="size-4" />} Iniciar transmissão
           </button>
         )}
-        {/* Tela do Estúdio para aparelhos da mesma rede (TV, projetor): sem YouTube e sem gravar */}
-        <button
-          type="button"
-          onClick={() => (cast ? setCastOpen(true) : void startNetCast())}
-          disabled={castBusy}
-          className={buttonClass(cast ? 'primary' : 'secondary', 'lg', 'w-full')}
-        >
-          {castBusy ? <Spinner /> : <Cast className="size-4" />}
-          {cast ? `Na rede · ${cast.count} ${cast.count === 1 ? 'aparelho' : 'aparelhos'}` : 'Transmitir na rede'}
-        </button>
         {liveOn && (
           <label className="flex items-center gap-2 text-xs text-ink-2">
             <input
@@ -3552,57 +3497,6 @@ export function Studio({
           />
         </div>
       )}
-      <Modal open={castOpen && Boolean(cast)} onClose={() => setCastOpen(false)} title="Transmitir na rede" size="sm">
-        {cast && (
-          <div className="space-y-4">
-            <p className="text-xs text-ink-2">
-              Abra no aparelho da sala (TV, projetor, computador): aponte a câmera para o QR Code ou digite o endereço. A imagem vai direto pela
-              rede, na qualidade da live. Não grava e não vai para o YouTube.
-            </p>
-            {castQr && (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img src={castQr} alt="QR Code da tela" className="mx-auto size-56 rounded-lg bg-white p-2" />
-            )}
-            <div className="space-y-1 text-center">
-              <p className="font-mono text-[11px] tracking-[0.06em] text-muted uppercase">Código</p>
-              <p className="num text-3xl font-semibold tracking-[0.2em] text-ink">{cast.code}</p>
-              <button
-                type="button"
-                onClick={() => void navigator.clipboard?.writeText(castUrl).then(() => toast('Endereço copiado'))}
-                className="max-w-full truncate text-xs text-brand"
-              >
-                {castUrl.replace(/^https?:\/\//, '')}
-              </button>
-            </div>
-            <div className="space-y-1.5">
-              <p className="font-mono text-[11px] tracking-[0.06em] text-muted uppercase">Cena que a sala vê</p>
-              <div className={cn('grid gap-2', canShare ? 'grid-cols-4' : 'grid-cols-2')}>
-                {SCENES.filter((sc) => canShare || !sc.desktop).map((sc) => (
-                  <button
-                    key={sc.key}
-                    type="button"
-                    aria-pressed={scene === sc.key}
-                    onClick={() => pickScene(sc.key)}
-                    className={cn(
-                      'flex flex-col items-center gap-1 rounded-xl border px-2 py-2 text-[11px] font-semibold transition',
-                      scene === sc.key ? 'border-red-500 bg-red-500/10 text-ink' : 'border-line text-ink-2 hover:bg-surface-2',
-                    )}
-                  >
-                    <sc.icon className={cn('size-4', scene === sc.key ? 'text-red-500' : 'text-muted')} />
-                    {sc.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <p className="text-center text-xs text-muted">
-              {cast.count ? `${cast.count} ${cast.count === 1 ? 'aparelho assistindo' : 'aparelhos assistindo'}` : 'Esperando algum aparelho abrir…'}
-            </p>
-            <button type="button" onClick={() => void stopNetCast()} className={buttonClass('primary', 'lg', 'w-full !bg-red-600 hover:!bg-red-700')}>
-              <Square className="size-3.5 fill-current" /> Finalizar
-            </button>
-          </div>
-        )}
-      </Modal>
       <Modal open={choosing && !full} onClose={() => setChoosing(false)} title="Qual PDF mostrar?" size="sm">
         {pdfList}
       </Modal>
