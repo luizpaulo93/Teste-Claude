@@ -364,11 +364,6 @@ export function Studio({
   // live no ar por outro aparelho ou outro app (YouTube, OBS…): este mostra a live de verdade, como os alunos veem.
   // Ao assumir ("Transmitir deste aparelho"), volta a mostrar a câmera e o microfone escolhidos aqui.
   const ytId = remote?.youtubeId || youtubeId;
-  const [ownCam, setOwnCam] = useState(false);
-  // assumiu a transmissão: na próxima vez que outro aparelho transmitir, volta a mostrar a live
-  useEffect(() => {
-    if (onAir) setOwnCam(false);
-  }, [onAir]);
   /** menu dos controles (celular/tablet): fecha ao tocar fora dele */
   const [ctlOpen, setCtlOpen] = useState(false);
   const ctlHead = useRef<HTMLButtonElement>(null);
@@ -387,7 +382,7 @@ export function Studio({
     document.addEventListener('pointerdown', away);
     return () => document.removeEventListener('pointerdown', away);
   }, [ctlOpen]);
-  const watchYt = !onAir && liveOn && Boolean(ytId) && !viewing && !ownCam;
+  const watchYt = !onAir && liveOn && Boolean(ytId) && !viewing;
   // o aparelho que só controla sempre mostra a imagem do principal
   const wantMirrorRef = useRef(true);
 
@@ -2654,15 +2649,6 @@ export function Studio({
                   allow="autoplay; encrypted-media; picture-in-picture"
                   className="absolute inset-0 z-20 size-full border-0 bg-black"
                 />
-              )}
-              {!onAir && liveOn && Boolean(ytId) && !viewing && (
-                <button
-                  type="button"
-                  onClick={() => setOwnCam((v) => !v)}
-                  className="absolute bottom-2 left-2 z-30 rounded-md bg-black/70 px-2.5 py-1.5 text-[11px] font-semibold text-white backdrop-blur"
-                >
-                  {ownCam ? 'Ver a live' : 'Ver a câmera deste aparelho'}
-                </button>
               )}
               {/* Quadradinho da câmera: arraste para qualquer lugar; toque para mudar o tamanho (não aparece na live) */}
               {(scene === 'both' || (scene === 'pdf' && pip)) && (camTrack.current || light) && (

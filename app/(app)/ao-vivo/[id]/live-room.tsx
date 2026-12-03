@@ -18,7 +18,6 @@ export function LiveRoom({
   messages,
   me,
   isAdmin,
-  watermark,
   serverNow,
   scheduledLabel,
   icons,
@@ -28,7 +27,6 @@ export function LiveRoom({
   messages: LiveMessage[];
   me: ProfileCard;
   isAdmin: boolean;
-  watermark: string;
   serverNow: number;
   scheduledLabel: string;
   icons: { scheduled: ReactNode; live: ReactNode };
@@ -63,7 +61,6 @@ export function LiveRoom({
               title={live.title}
               live={live.status === 'live'}
               poster={live.cover_url || youtubeThumb(live.youtube_id)}
-              watermark={watermark}
             />
           ) : (
             <div className="grid aspect-video place-items-center bg-surface-2 text-center sm:rounded-xl">

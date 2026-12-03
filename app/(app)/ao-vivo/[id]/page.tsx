@@ -49,7 +49,6 @@ export default async function LivePage({ params }: { params: Promise<{ id: strin
         messages={messages}
         me={{ id: viewer.userId, full_name: viewer.profile.full_name || viewer.email, avatar_url: viewer.profile.avatar_url, role: viewer.profile.role }}
         isAdmin={viewer.isAdmin}
-        watermark={`${viewer.profile.full_name || ''} · ${viewer.email}`.trim()}
         serverNow={Date.now()}
         scheduledLabel={formatDateTime(live.starts_at)}
         icons={{ scheduled: <CalendarClock className="size-7" />, live: <Radio className="size-4" /> }}
