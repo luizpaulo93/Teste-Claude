@@ -355,12 +355,20 @@ class FloatingControls(private val svc: StudioService) {
             row.addView(chip("Canto " + cornerArrow(cam), false) { nextCorner(cam.id) }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
             row.addView(SeekBar(svc).apply {
                 max = 100
-                progress = (((cam.w - 0.08f) / 0.92f) * 100).toInt().coerceIn(0, 100)
+                val mw = maxW(cam)
+                progress = (((cam.w - 0.08f) / (mw - 0.08f).coerceAtLeast(0.01f)) * 100).toInt().coerceIn(0, 100)
+                var r = right(cam)
+                var b = bottom(cam)
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(sb: SeekBar, p: Int, u: Boolean) {
-                        if (u) Studio.updateLayer(cam.id, save = false, notify = false) { resized(it, 0.08f + p / 100f * 0.92f) }
+                        if (u) Studio.updateLayer(cam.id, save = false, notify = false) {
+                            resized(it, 0.08f + p / 100f * (maxW(it) - 0.08f), r, b)
+                        }
                     }
-                    override fun onStartTrackingTouch(sb: SeekBar) {}
+                    override fun onStartTrackingTouch(sb: SeekBar) {
+                        // O canto é decidido no início do gesto e não muda durante o arraste.
+                        Studio.current().layers.firstOrNull { it.id == cam.id }?.let { r = right(it); b = bottom(it) }
+                    }
                     override fun onStopTrackingTouch(sb: SeekBar) { Studio.save() }
                 })
             }, LinearLayout.LayoutParams(0, -2, 1f))
@@ -372,8 +380,11 @@ class FloatingControls(private val svc: StudioService) {
 
     private fun short(s: String) = s.removePrefix("Nome: ").let { if (it.length > 18) it.take(17) + "…" else it }
 
-    private fun right(l: Layer) = l.x + l.w / 2 > 0.5f
-    private fun bottom(l: Layer) = l.y + l.h / 2 > 0.5f
+    // Lado mais próximo da borda da cena (estável mesmo quando a câmera fica grande)
+    private fun right(l: Layer) = (1f - (l.x + l.w)) < l.x
+    private fun bottom(l: Layer) = (1f - (l.y + l.h)) < l.y
+    /** Maior largura possível sem a câmera sair da cena (respeita a proporção). */
+    private fun maxW(l: Layer) = if (l.h <= 0f) 1f else minOf(1f, l.w / l.h)
     private fun cornerArrow(l: Layer) = when {
         right(l) && bottom(l) -> "↘"
         !right(l) && bottom(l) -> "↙"
@@ -381,9 +392,9 @@ class FloatingControls(private val svc: StudioService) {
         else -> "↗"
     }
 
-    /** Próximo canto: ↘ → ↙ → ↖ → ↗ → ↘ */
+    /** Próximo canto: ↘ → ↙ → ↖ → ↗ → ↘ (encostada na quina da cena do estúdio) */
     private fun nextCorner(id: String) {
-        val m = 0.02f
+        val m = 0f
         Studio.updateLayer(id) { l ->
             val (nx, ny) = when {
                 right(l) && bottom(l) -> m to 1f - l.h - m
@@ -395,12 +406,15 @@ class FloatingControls(private val svc: StudioService) {
         }
     }
 
-    /** Novo tamanho mantendo a proporção e o canto em que a câmera está. */
-    private fun resized(l: Layer, nw0: Float): Layer {
-        val nw = nw0.coerceIn(0.08f, 1f)
-        val nh = nw * l.h / l.w
-        val nx = if (right(l)) l.x + l.w - nw else l.x
-        val ny = if (bottom(l)) l.y + l.h - nh else l.y
+    /**
+     * Novo tamanho mantendo a proporção, com a quina da câmera travada na quina da cena
+     * em que ela está (ex.: no canto ↗, o canto superior direito da webcam fica preso lá).
+     */
+    private fun resized(l: Layer, nw0: Float, r: Boolean, b: Boolean): Layer {
+        val nw = nw0.coerceIn(0.08f, maxW(l))
+        val nh = (nw * l.h / l.w).coerceAtMost(1f)
+        val nx = if (r) 1f - nw else 0f
+        val ny = if (b) 1f - nh else 0f
         return l.copy(x = nx, y = ny, w = nw, h = nh)
     }
 

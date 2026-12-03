@@ -872,7 +872,7 @@ class StudioActivity : AppCompatActivity() {
 
     /** Leva a camada para o próximo canto: ↘ ↙ ↖ ↗ */
     private fun nextCorner(l: Layer) {
-        val m = 0.02f
+        val m = 0f
         val right = l.x + l.w / 2 > 0.5f
         val bottom = l.y + l.h / 2 > 0.5f
         val (nx, ny) = when {
