@@ -978,3 +978,10 @@ alter table mentoria_cards add column if not exists late_from date;
 -- ============================================================================
 alter table live_sessions add column if not exists yt_channel text not null default '';
 create index if not exists lives_youtube_idx on live_sessions (youtube_id);
+
+-- ============================================================================
+-- Versão 40: a transmissão da tela para a rede saiu da plataforma (vai para um app à parte).
+-- Apaga as tabelas, se chegaram a ser criadas.
+-- ============================================================================
+drop table if exists screen_signals;
+drop table if exists screen_casts;
