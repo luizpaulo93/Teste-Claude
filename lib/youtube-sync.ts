@@ -97,6 +97,13 @@ export async function syncYoutubeLives({ force = false, gapMs = EVERY_MS } = {})
   }
   const channels = await listChannels();
   const res: SyncResult = { channels: channels.length, added: 0, updated: 0, errors: [] };
+  // agendadas não entram: as que vieram do YouTube e o admin ainda não liberou nem mexeu saem da lista
+  // (voltam sozinhas quando a live começar)
+  const dropped = await sql.query<{ id: string }>(
+    `delete from live_sessions where yt_channel <> '' and status = 'scheduled' and not is_published
+        and cardinality(audience) = 0 and jsonb_array_length(materials) = 0 returning id`,
+  );
+  res.updated += dropped.length;
   if (!channels.length) return res;
 
   for (const ch of channels) {
