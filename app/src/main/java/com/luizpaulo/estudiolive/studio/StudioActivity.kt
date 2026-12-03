@@ -888,8 +888,11 @@ class StudioActivity : AppCompatActivity() {
             toast("Conecte o tablet a uma rede Wi-Fi (ou ligue o roteador do tablet)")
             return
         }
-        if (!e.startLan()) { toast("Não foi possível iniciar a transmissão na rede"); return }
-        shareDialog()
+        val go = {
+            if (engine?.startLan() == true) shareDialog() else toast("Não foi possível iniciar a transmissão na rede")
+        }
+        // Como na gravação: se a cena tem a tela do tablet, escolhe primeiro o app (ou a tela inteira).
+        if (StudioControl.hasScreen() && e.projection == null) requestProjection(go, { go() }) else go()
     }
 
     /** IP + QR code para os outros aparelhos, troca de cena e botão de finalizar. */

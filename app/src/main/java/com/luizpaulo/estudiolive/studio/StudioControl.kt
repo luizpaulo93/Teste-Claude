@@ -18,6 +18,7 @@ import com.luizpaulo.estudiolive.util.Prefs
 object StudioControl {
     const val REC = "rec"
     const val LIVE = "live"
+    const val LAN = "lan"
 
     private fun engine() = StudioService.instance?.engine
 
@@ -88,7 +89,9 @@ object StudioControl {
     /** Pede a captura de tela se a cena usar, e então começa. */
     fun launch(ctx: Context, action: String, server: String, key: String) {
         val e = engine() ?: return
-        if (needsProjection() && e.projection == null) {
+        // Na rede não vai som: só precisa da captura se a cena tiver a tela do tablet.
+        val need = if (action == LAN) hasScreen() else needsProjection()
+        if (need && e.projection == null) {
             ctx.startActivity(Intent(ctx, ProjectionActivity::class.java)
                 .putExtra("action", action).putExtra("server", server).putExtra("key", key)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -99,7 +102,9 @@ object StudioControl {
 
     fun start(ctx: Context, action: String, server: String = "", key: String = "") {
         val e = engine() ?: return
-        if (action == REC) {
+        if (action == LAN) {
+            if (!e.startLan()) Toast.makeText(ctx, "Não foi possível transmitir na rede.", Toast.LENGTH_SHORT).show()
+        } else if (action == REC) {
             if (!e.startRecording()) Toast.makeText(ctx, "Não foi possível gravar.", Toast.LENGTH_SHORT).show()
         } else {
             e.startStream(server, key)

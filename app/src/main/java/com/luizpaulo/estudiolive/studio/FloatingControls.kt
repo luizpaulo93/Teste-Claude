@@ -56,6 +56,7 @@ class FloatingControls(private val svc: StudioService) {
     private lateinit var preview: SurfaceView
     private lateinit var qrBox: LinearLayout
     private var qrUrl: String? = null
+    private var wantQr = false
     private lateinit var btnCc: TextView
     private val timerLabels = HashMap<String, TextView>()
     private var expanded = false
@@ -213,8 +214,7 @@ class FloatingControls(private val svc: StudioService) {
             val e = svc.engine
             if (e.lan != null) e.stopLan()
             else if (com.luizpaulo.estudiolive.net.LanShare.localIp() == null) android.widget.Toast.makeText(svc, "Conecte o tablet a um Wi-Fi", android.widget.Toast.LENGTH_SHORT).show()
-            else if (!e.startLan()) android.widget.Toast.makeText(svc, "Não foi possível transmitir na rede", android.widget.Toast.LENGTH_SHORT).show()
-            else ui.postDelayed({ if (qrBox.visibility != View.VISIBLE) toggleQr() }, 300)
+            else { wantQr = true; StudioControl.launch(svc, StudioControl.LAN, "", "") }
         }
         btnCc = chip("CC", false) { svc.setCaptions(!Captions.enabled) }
         val open = iconBtn(R.drawable.ic_full, true, "Abrir o app") {
@@ -489,6 +489,8 @@ class FloatingControls(private val svc: StudioService) {
         btnLive.imageTintList = if (live) null else ColorStateList.valueOf(Color.WHITE)
         val lanOn = e.lan != null
         if (!lanOn && qrUrl != null) hideQr()
+        // Acabou de ligar pelo popup (talvez depois de escolher o app): mostra o QR code.
+        if (lanOn && wantQr) { wantQr = false; if (qrBox.visibility != View.VISIBLE) toggleQr() }
         btnShare.imageTintList = ColorStateList.valueOf(if (lanOn) Color.BLACK else Color.WHITE)
         (btnShare.background as? GradientDrawable)?.setColor(Color.parseColor(if (lanOn) "#FFD54F" else "#2A2D35"))
         btnShare.contentDescription = if (lanOn) "Finalizar transmissão na rede" else "Transmitir para a rede"
