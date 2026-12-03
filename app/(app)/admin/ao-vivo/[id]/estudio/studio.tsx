@@ -2545,10 +2545,11 @@ export function Studio({
   return (
     <div
       className={cn(
-        'grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]',
+        // o mesmo espaço entre todos os blocos (no celular, 12 px; no computador, 16 px)
+        'grid gap-3 lg:grid-cols-[minmax(0,1fr)_360px] lg:gap-4',
       )}
     >
-      <div className="order-1 min-w-0 space-y-3 lg:col-start-1 lg:row-start-1">
+      <div className="order-1 flex min-w-0 flex-col gap-3 lg:col-start-1 lg:row-start-1">
         <div
           ref={stage}
           className={cn(
@@ -3240,7 +3241,7 @@ export function Studio({
         </div>
       </div>
 
-      <div ref={ctlB} className={cn('order-2 space-y-3 lg:col-start-2 lg:row-start-2', mobile && !full && !ctlOpen && 'hidden')}>
+      <div ref={ctlB} className={cn('order-2 flex flex-col gap-3 lg:col-start-2 lg:row-start-2', mobile && !full && !ctlOpen && 'hidden')}>
         {/* Iniciar/encerrar logo abaixo do chat, antes das configurações */}
         {onAir ? (
           <button type="button" onClick={() => void endLive()} disabled={busy} className={buttonClass('secondary', 'lg', 'w-full')}>
