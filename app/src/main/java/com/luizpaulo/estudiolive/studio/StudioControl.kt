@@ -21,6 +21,17 @@ object StudioControl {
 
     private fun engine() = StudioService.instance?.engine
 
+    fun hasScreen() = Studio.allLayers().any { it.type == SourceType.SCREEN }
+
+    /** Android 14+: deixa escolher "Um app" ou "Tela inteira". */
+    fun captureIntent(ctx: Context): Intent {
+        val mpm = ctx.getSystemService(MediaProjectionManager::class.java)
+        if (Build.VERSION.SDK_INT >= 34) {
+            try { return mpm.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForUserChoice()) } catch (_: Exception) {}
+        }
+        return mpm.createScreenCaptureIntent()
+    }
+
     fun needsProjection(): Boolean {
         val e = engine() ?: return false
         return Studio.allLayers().any { it.type == SourceType.SCREEN } || (e.audio.wantSystem && Build.VERSION.SDK_INT >= 29)
@@ -45,7 +56,8 @@ object StudioControl {
                 e.stopStream()
                 YouTubeLive.end(ctx)
             }
-            if (e.rtmp == null && e.recorder == null) StudioService.instance?.stopProjection()
+            // Se a cena tem a tela do tablet, o espelhamento continua (para ajustar/cortar).
+            if (e.rtmp == null && e.recorder == null && !hasScreen()) StudioService.instance?.stopProjection()
             return
         }
         if (action == REC) { launch(ctx, REC, "", ""); return }
@@ -110,7 +122,6 @@ class ProjectionActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val mpm = getSystemService(MediaProjectionManager::class.java)
-        launcher.launch(mpm.createScreenCaptureIntent())
+        launcher.launch(StudioControl.captureIntent(this))
     }
 }

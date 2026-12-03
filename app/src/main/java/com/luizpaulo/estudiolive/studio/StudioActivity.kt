@@ -783,12 +783,18 @@ class StudioActivity : AppCompatActivity() {
             SourceType.VIDEO -> { { videoDialog(l) } }
             SourceType.TEXT -> { { textDialog(l) } }
             SourceType.REMOTE_CAMERA -> { { remoteDialog(l) } }
+            SourceType.SCREEN -> { { if (engine?.projection == null) requestProjection({}) else switchScreen() } }
             SourceType.COLOR -> { {
                 pickColor("Cor de fundo", l.color) { c -> Prefs.setLastColor(this, c); Studio.updateLayer(l.id, sources = true) { it.copy(color = c, name = "Fundo ${hex(c)}") } }
             } }
             else -> null
         }
-        if (edit != null) add("Editar") { edit() }
+        val editName = when {
+            l.type == SourceType.SCREEN -> if (engine?.projection == null) "Espelhar" else "Trocar"
+            l.type == SourceType.REMOTE_CAMERA -> "IP"
+            else -> "Editar"
+        }
+        if (edit != null) add(editName, l.type == SourceType.SCREEN && engine?.projection == null) { edit() }
         if (!l.type.isDynamicText) add("Cortar", cropMode) {
             cropMode = !cropMode
             if (cropMode) toast("Arraste as alças amarelas para cortar")
@@ -1227,17 +1233,21 @@ class StudioActivity : AppCompatActivity() {
         if (engine?.projection != null) { then(); return }
         afterProjection = then
         projectionFailed = failed
-        val mpm = getSystemService(MediaProjectionManager::class.java)
-        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+        projectionLauncher.launch(StudioControl.captureIntent(this))
     }
 
-    /** A tela só é capturada de verdade quando você grava ou transmite. */
+    /** Ao adicionar a tela, o espelhamento começa na hora (sem gravar), para ajustar e cortar. */
     private fun addScreen() {
         val existing = Studio.current().layers.firstOrNull { it.type == SourceType.SCREEN }
-        if (existing != null) { Studio.select(existing.id); return }
-        Studio.addLayer(Layer(type = SourceType.SCREEN, name = "Tela do tablet", x = 0f, y = 0f, w = 1f, h = 1f), atBottom = true)
-        val e = engine
-        if (e != null && e.isEncoding && e.projection == null) requestProjection({})
+        if (existing != null) Studio.select(existing.id)
+        else Studio.addLayer(Layer(type = SourceType.SCREEN, name = "Tela do tablet", x = 0f, y = 0f, w = 1f, h = 1f), atBottom = true)
+        if (engine?.projection == null) requestProjection({ toast("Espelhando. Ajuste e corte à vontade.") })
+    }
+
+    /** Escolher de novo o app ou a tela inteira. */
+    private fun switchScreen() {
+        StudioService.instance?.stopProjection()
+        ui.postDelayed({ requestProjection({ toast("Espelhamento trocado") }) }, 300)
     }
 
     private fun needsProjection(): Boolean =
@@ -1252,7 +1262,7 @@ class StudioActivity : AppCompatActivity() {
 
     private fun releaseProjectionIfIdle() {
         val e = engine ?: return
-        if (e.rtmp == null && e.recorder == null) StudioService.instance?.stopProjection()
+        if (e.rtmp == null && e.recorder == null && !StudioControl.hasScreen()) StudioService.instance?.stopProjection()
     }
 
     private fun remoteDialog(existing: Layer?) {
