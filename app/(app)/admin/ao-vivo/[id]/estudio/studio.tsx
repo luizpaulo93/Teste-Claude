@@ -382,7 +382,10 @@ export function Studio({
     document.addEventListener('pointerdown', away);
     return () => document.removeEventListener('pointerdown', away);
   }, [ctlOpen]);
-  const watchYt = !onAir && liveOn && Boolean(ytId) && !viewing;
+  const watchYt = !onAir && !armed && liveOn && Boolean(ytId) && !viewing;
+  // só acompanhando (outro aparelho controla ou outro app transmite): câmera e microfone ficam desligados aqui;
+  // ligam ao tocar em "Transmitir deste aparelho" (armed)
+  const standby = light || watchYt;
   // o aparelho que só controla sempre mostra a imagem do principal
   const wantMirrorRef = useRef(true);
 
@@ -1015,13 +1018,13 @@ export function Studio({
   // Câmera escolhida
   useEffect(() => {
     if (!cam) return;
-    if (feed && !light) {
+    if (feed && !standby) {
       // câmera de outro aparelho: a daqui continua no ar até a imagem dele chegar (troca sem buraco)
       applyFeed();
       return;
     }
     window.clearTimeout(feedTimer.current);
-    if (cam === 'none' || light) {
+    if (cam === 'none' || standby) {
       comp.current?.setCamera(null);
       // (a faixa do outro aparelho não é nossa para parar)
       if (!camRemote.current) camTrack.current?.stop();
@@ -1075,7 +1078,7 @@ export function Studio({
     return () => {
       cancelled = true;
     };
-  }, [cam, res, light, feed]);
+  }, [cam, res, standby, feed]);
 
   /** Espelhar a tela inteira ou uma janela (o navegador mostra a lista para escolher). */
   async function shareScreen(surface: 'monitor' | 'window') {
@@ -1142,7 +1145,7 @@ export function Studio({
     micStream.current?.getTracks().forEach((t) => t.stop());
     micStream.current = null;
     setMicLabel('');
-    if (mic === 'none' || light) return;
+    if (mic === 'none' || standby) return;
     let cancelled = false;
     navigator.mediaDevices
       .getUserMedia({
@@ -1170,7 +1173,7 @@ export function Studio({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mic, mixer, micKick, light]);
+  }, [mic, mixer, micKick, standby]);
 
   // Silenciar o microfone (a live continua, só sem som)
   useEffect(() => {
