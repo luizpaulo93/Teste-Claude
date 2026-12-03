@@ -52,6 +52,7 @@ class FloatingControls(private val svc: StudioService) {
     private lateinit var status: TextView
     private lateinit var btnRec: ImageButton
     private lateinit var btnLive: ImageButton
+    private lateinit var btnShare: ImageButton
     private lateinit var preview: SurfaceView
     private lateinit var btnCc: TextView
     private val timerLabels = HashMap<String, TextView>()
@@ -195,12 +196,19 @@ class FloatingControls(private val svc: StudioService) {
         val bar = LinearLayout(svc).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(10), 0, 0) }
         btnRec = iconBtn(R.drawable.ic_rec, false, "Gravar") { StudioControl.toggle(svc, StudioControl.REC) }
         btnLive = iconBtn(R.drawable.ic_live, true, "Transmitir") { StudioControl.toggle(svc, StudioControl.LIVE) }
+        // Transmitir para a rede: liga; com ela ligada, o mesmo botão finaliza.
+        btnShare = iconBtn(R.drawable.ic_cast, true, "Transmitir para a rede") {
+            val e = svc.engine
+            if (e.lan != null) e.stopLan()
+            else if (com.luizpaulo.estudiolive.net.LanShare.localIp() == null) android.widget.Toast.makeText(svc, "Conecte o tablet a um Wi-Fi", android.widget.Toast.LENGTH_SHORT).show()
+            else if (!e.startLan()) android.widget.Toast.makeText(svc, "Não foi possível transmitir na rede", android.widget.Toast.LENGTH_SHORT).show()
+        }
         btnCc = chip("CC", false) { svc.setCaptions(!Captions.enabled) }
         val open = iconBtn(R.drawable.ic_full, true, "Abrir o app") {
             svc.startActivity(Intent(svc, StudioActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
         }
         val close = iconBtn(R.drawable.ic_close, true, "Fechar controles") { svc.hideOverlays() }
-        for (v in listOf(btnRec, btnLive, btnCc, open, close)) {
+        for (v in listOf(btnRec, btnLive, btnShare, btnCc, open, close)) {
             bar.addView(v, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(4) })
         }
         panel.addView(bar)
@@ -431,12 +439,16 @@ class FloatingControls(private val svc: StudioService) {
         if (root == null) return
         val e = svc.engine
         val rec = e.recorder != null
-        val live = e.rtmp != null
+        val live = e.rtmp != null || e.lan != null
         ring.setStroke(dp(if (rec || live) 3 else 2), Color.parseColor(if (rec || live) "#FF4D4F" else "#55FFFFFF"))
         if (!expanded) return
         btnRec.setImageResource(if (rec) R.drawable.ic_stop else R.drawable.ic_rec)
         btnLive.setImageResource(if (live) R.drawable.ic_live_stop else R.drawable.ic_live)
         btnLive.imageTintList = if (live) null else ColorStateList.valueOf(Color.WHITE)
+        val lanOn = e.lan != null
+        btnShare.imageTintList = ColorStateList.valueOf(if (lanOn) Color.BLACK else Color.WHITE)
+        (btnShare.background as? GradientDrawable)?.setColor(Color.parseColor(if (lanOn) "#FFD54F" else "#2A2D35"))
+        btnShare.contentDescription = if (lanOn) "Finalizar transmissão na rede" else "Transmitir para a rede"
         val cc = Captions.enabled
         btnCc.setTextColor(if (cc) Color.BLACK else Color.WHITE)
         (btnCc.background as? GradientDrawable)?.setColor(Color.parseColor(if (cc) "#FFD54F" else "#2A2D35"))

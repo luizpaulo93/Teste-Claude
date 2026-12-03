@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>Estúdio ao vivo</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: system-ui, -apple-system, Roboto, sans-serif; }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: #aaa;
+         font-size: 18px; text-align: center; padding: 24px; pointer-events: none; }
+  #fs { position: fixed; right: 16px; bottom: 16px; background: rgba(30,30,36,.8); color: #fff; border: 0;
+        border-radius: 22px; padding: 11px 18px; font-size: 15px; transition: opacity .4s; }
+  .hide { opacity: 0; pointer-events: none; }
+</style>
+</head>
+<body>
+<video id="v" muted autoplay playsinline disablepictureinpicture></video>
+<div id="msg">Conectando ao estúdio…</div>
+<button id="fs">Tela cheia</button>
+<script src="jmuxer.min.js"></script>
+<script>
+(function () {
+  var v = document.getElementById('v'), msg = document.getElementById('msg'), fs = document.getElementById('fs');
+  var jm = null, ctrl = null, hideT = 0;
+
+  function say(t) { msg.textContent = t; }
+
+  function newMuxer() {
+    if (jm) { try { jm.destroy(); } catch (e) {} }
+    jm = new JMuxer({
+      node: v, mode: 'video', flushingTime: 0, maxDelay: 400, clearBuffer: true, fps: 30, debug: false,
+      onError: function () { if (ctrl) ctrl.abort(); }
+    });
+  }
+
+  function concat(a, b) {
+    if (!a.length) return b;
+    var c = new Uint8Array(a.length + b.length);
+    c.set(a, 0); c.set(b, a.length);
+    return c;
+  }
+
+  function run() {
+    if (!(window.MediaSource || window.ManagedMediaSource)) {
+      say('Este navegador não consegue mostrar o vídeo. Use Chrome, Edge, Firefox ou Safari atualizado.');
+      return;
+    }
+    newMuxer();
+    ctrl = window.AbortController ? new AbortController() : null;
+    var buf = new Uint8Array(0), lastPts = -1, got = false;
+    fetch('/s', { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined }).then(function (r) {
+      var rd = r.body.getReader();
+      function pump() {
+        return rd.read().then(function (res) {
+          if (res.done) throw new Error('fim');
+          buf = concat(buf, res.value);
+          while (buf.length >= 13) {
+            var dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+            var len = dv.getUint32(0);
+            if (buf.length < 13 + len) break;
+            var pts = dv.getUint32(5) * 4294967296 + dv.getUint32(9);
+            var data = buf.slice(13, 13 + len);
+            buf = buf.subarray(13 + len);
+            var dur = lastPts < 0 ? 33 : Math.min(100, Math.max(5, (pts - lastPts) / 1000));
+            lastPts = pts;
+            jm.feed({ video: data, duration: dur });
+            if (!got) { got = true; say(''); }
+          }
+          return pump();
+        });
+      }
+      return pump();
+    }).catch(function () {}).then(function () {
+      say('Reconectando…');
+      setTimeout(run, 1500);
+    });
+  }
+
+  // Mantém o atraso baixo: se o vídeo ficar para trás, pula para o mais recente.
+  setInterval(function () {
+    if (v.buffered.length) {
+      var end = v.buffered.end(v.buffered.length - 1);
+      if (end - v.currentTime > 0.7) v.currentTime = end - 0.15;
+    }
+    if (v.paused) { var p = v.play(); if (p && p.catch) p.catch(function () {}); }
+  }, 500);
+
+  function showBtn() {
+    fs.classList.remove('hide');
+    clearTimeout(hideT);
+    hideT = setTimeout(function () { fs.classList.add('hide'); }, 3000);
+  }
+  document.addEventListener('pointerdown', showBtn);
+  document.addEventListener('mousemove', showBtn);
+  fs.addEventListener('click', function () {
+    var el = document.documentElement;
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    } else if (el.requestFullscreen) {
+      el.requestFullscreen().catch(function () {});
+    } else if (el.webkitRequestFullscreen) {
+      el.webkitRequestFullscreen();
+    } else if (v.webkitEnterFullscreen) {
+      v.webkitEnterFullscreen();
+    }
+  });
+  showBtn();
+  run();
+})();
+</script>
+</body>
+</html>

@@ -71,4 +71,5 @@ dependencies {
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.19.2")
     implementation("com.google.android.gms:play-services-auth:21.2.0")
     implementation("androidx.media3:media3-exoplayer:1.4.1")
+    implementation("com.google.zxing:core:3.5.3")
 }

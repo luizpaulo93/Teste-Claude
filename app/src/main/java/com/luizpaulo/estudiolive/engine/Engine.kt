@@ -20,6 +20,7 @@ import android.view.Surface
 import com.luizpaulo.estudiolive.model.Layer
 import com.luizpaulo.estudiolive.model.SourceType
 import com.luizpaulo.estudiolive.model.isDynamicText
+import com.luizpaulo.estudiolive.net.LanShare
 import com.luizpaulo.estudiolive.util.ImageLoader
 import com.luizpaulo.estudiolive.util.Prefs
 import com.luizpaulo.estudiolive.util.TextRenderer
@@ -96,7 +97,7 @@ class Engine(private val ctx: Context) {
         audio.wantSystem = Prefs.sysAudio(ctx)
     }
 
-    val isEncoding get() = streamOut != null || recOut != null
+    val isEncoding get() = streamOut != null || recOut != null || lanOut != null
 
     fun setResolution(h: Int) {
         if (isEncoding) return
@@ -429,14 +430,17 @@ class Engine(private val ctx: Context) {
         prepare(layers)
         // Prévia a 60 quadros/s (mais responsiva); gravação e live a 30.
         encodeTick = !encodeTick
-        for (out in arrayOf(streamOut, recOut)) {
+        val lanO = lanOut
+        for (out in arrayOf(streamOut, recOut, lanO)) {
             if (!encodeTick) break
             if (out == null || out.surface == EGL14.EGL_NO_SURFACE) continue
             egl.makeCurrent(out.surface)
             GLES20.glViewport(0, 0, out.w, out.h)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            drawScene(layers, false, out.w.toFloat(), out.h.toFloat())
+            // Na rede vai só a cena: sem legendas.
+            val ls = if (out === lanO) layers.filter { it.type != SourceType.CAPTIONS } else layers
+            drawScene(ls, false, out.w.toFloat(), out.h.toFloat())
             egl.setTime(out.surface, now)
             egl.swap(out.surface)
         }
@@ -743,6 +747,49 @@ class Engine(private val ctx: Context) {
         throw IllegalStateException("Sem codificador de vídeo")
     }
 
+    // ---------- Transmitir para a rede (outros aparelhos no mesmo Wi-Fi) ----------
+    // Só a imagem da cena (sem som e sem legendas), H.264 com a mesma qualidade da câmera do celular.
+
+    @Volatile private var lanOut: VOut? = null
+    @Volatile var lan: LanShare? = null
+        private set
+
+    val lanUrl: String? get() {
+        val s = lan ?: return null
+        val ip = LanShare.localIp() ?: return null
+        return if (s.port == 80) "http://$ip" else "http://$ip:${s.port}"
+    }
+
+    /** Liga o compartilhamento. Devolve false se não conseguiu abrir a porta. */
+    @Synchronized
+    fun startLan(): Boolean {
+        if (lan != null) return true
+        val share = LanShare(ctx) { lanOut?.enc?.requestKeyFrame() }
+        if (!share.start()) return false
+        return try {
+            val bps = if (canvasH >= 1080) 9_000_000 else 5_000_000
+            val enc = VideoEncoder(canvasW, canvasH, bps, FPS, 1,
+                onFormat = { share.onFormat(it) }, onSample = { share.onVideo(it) }, cbr = false)
+            val out = VOut(enc, canvasW, canvasH, "H.264 ${canvasH}p")
+            attach(out)
+            lanOut = out
+            lan = share
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "lan", e)
+            share.stop()
+            false
+        }
+    }
+
+    @Synchronized
+    fun stopLan() {
+        val s = lan ?: return
+        lan = null
+        s.stop()
+        lanOut?.let { lanOut = null; detach(it) }
+    }
+
     @Synchronized
     fun startStream(server: String, key: String) {
         if (rtmp != null) return
@@ -808,10 +855,16 @@ class Engine(private val ctx: Context) {
         val parts = mutableListOf<String>()
         rtmp?.let { parts += "●  " + it.statusText() }
         recorder?.let { parts += "●  " + it.statusText() }
+        lan?.let { l ->
+            val n = l.viewers
+            parts += "●  Na rede  " + (lanUrl?.removePrefix("http://") ?: "sem Wi-Fi") + "  ·  " +
+                (if (n == 1) "1 aparelho" else "$n aparelhos")
+        }
         return if (parts.isEmpty()) null else parts.joinToString("     ")
     }
 
     fun release() {
+        stopLan()
         stopStream()
         stopRecording()
         audio.release()

@@ -85,6 +85,7 @@ class StudioActivity : AppCompatActivity() {
     private lateinit var sceneBar: LinearLayout
     private lateinit var btnLive: MaterialButton
     private lateinit var btnRec: MaterialButton
+    private lateinit var btnShare: MaterialButton
     private val ui = Handler(Looper.getMainLooper())
     private var engine: Engine? = null
     private var holderSurface: SurfaceHolder? = null
@@ -142,6 +143,7 @@ class StudioActivity : AppCompatActivity() {
         sceneBar = findViewById(R.id.sceneBar)
         btnLive = findViewById(R.id.btnLive)
         btnRec = findViewById(R.id.btnRec)
+        btnShare = findViewById(R.id.btnShare)
 
         preview.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(h: SurfaceHolder) {}
@@ -166,6 +168,8 @@ class StudioActivity : AppCompatActivity() {
             else askOverlay(force = true)
         }
         btnRec.setOnClickListener { toggleRec() }
+        btnShare.setOnClickListener { if (engine?.lan == null) startShare() else shareDialog() }
+        pill.setOnClickListener { if (engine?.lan != null) shareDialog() }
         btnLive.setOnClickListener { toggleLive() }
         side = findViewById(R.id.sidePanel)
         sideBody = findViewById(R.id.sideBody)
@@ -261,6 +265,8 @@ class StudioActivity : AppCompatActivity() {
             btnLive.text = if (live) "Encerrar" else "Ao vivo"
             btnLive.backgroundTintList = ColorStateList.valueOf(if (live) Color.parseColor("#3A3D45") else Color.parseColor("#FF4D4F"))
             btnRec.setIconResource(if (e?.recorder != null) R.drawable.ic_stop else R.drawable.ic_rec)
+            btnShare.iconTint = ColorStateList.valueOf(Color.parseColor(if (e?.lan != null) "#FFD54F" else "#EDEDED"))
+            shareRefresh?.invoke()
             if (StudioService.instance == null && engine != null) { finish(); return }
             if (e != null) autoAspect(e)
             if (sourcesBody != null && panel == PANEL_SOURCES) {
@@ -868,6 +874,94 @@ class StudioActivity : AppCompatActivity() {
             it.copy(x = it.x + it.w / 2 - nw / 2, y = it.y + it.h / 2 - nh / 2, w = nw, h = nh)
         }
         dialog("Ajustes de ${l.name}", box) { Studio.save() }
+    }
+
+    // ---------- Transmitir para a rede ----------
+
+    private var shareRefresh: (() -> Unit)? = null
+
+    private fun startShare() {
+        val e = engine ?: return
+        if (com.luizpaulo.estudiolive.net.LanShare.localIp() == null) {
+            toast("Conecte o tablet a uma rede Wi-Fi (ou ligue o roteador do tablet)")
+            return
+        }
+        if (!e.startLan()) { toast("Não foi possível iniciar a transmissão na rede"); return }
+        shareDialog()
+    }
+
+    private fun qrBitmap(text: String, size: Int): android.graphics.Bitmap {
+        val m = com.google.zxing.qrcode.QRCodeWriter().encode(text, com.google.zxing.BarcodeFormat.QR_CODE, size, size,
+            mapOf(com.google.zxing.EncodeHintType.MARGIN to 1))
+        val px = IntArray(size * size)
+        for (y in 0 until size) for (x in 0 until size) px[y * size + x] = if (m[x, y]) Color.BLACK else Color.WHITE
+        return android.graphics.Bitmap.createBitmap(px, size, size, android.graphics.Bitmap.Config.ARGB_8888)
+    }
+
+    /** IP + QR code para os outros aparelhos, troca de cena e botão de finalizar. */
+    private fun shareDialog() {
+        val e = engine ?: return
+        val url = e.lanUrl ?: "Sem Wi-Fi"
+        val box = vbox().apply { gravity = Gravity.CENTER_HORIZONTAL }
+        box.addView(TextView(this).apply {
+            text = "No outro aparelho, conectado ao mesmo Wi-Fi, abra o navegador e digite o endereço ou leia o QR code:"
+            setTextColor(Color.parseColor("#B8BBC4")); textSize = 14f
+            setPadding(0, dp(4), 0, dp(10))
+        })
+        box.addView(TextView(this).apply {
+            text = url.removePrefix("http://")
+            setTextColor(Color.WHITE); textSize = 26f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextIsSelectable(true)
+        })
+        if (url.startsWith("http")) {
+            box.addView(ImageView(this).apply {
+                setImageBitmap(qrBitmap(url, 512))
+                background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.WHITE) }
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                clipToOutline = true
+            }, LinearLayout.LayoutParams(dp(220), dp(220)).apply { topMargin = dp(10); bottomMargin = dp(8) })
+        }
+        val viewers = TextView(this).apply { setTextColor(Color.parseColor("#9A9DA6")); textSize = 13f; gravity = Gravity.CENTER }
+        box.addView(viewers)
+        box.addView(TextView(this).apply {
+            text = "CENA QUE ELES VEEM"; textSize = 11f; letterSpacing = 0.08f
+            setTextColor(Color.parseColor("#8A8D96")); setPadding(0, dp(14), 0, dp(6))
+        })
+        val sceneRow = LinearLayout(this)
+        box.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(sceneRow) })
+        var lastIdx = -1
+        fun fillScenes() {
+            lastIdx = Studio.currentIndex
+            sceneRow.removeAllViews()
+            Studio.scenes.forEachIndexed { i, sc ->
+                sceneRow.addView(miniBtn(sc.name, i == Studio.currentIndex) { Studio.selectScene(i); fillScenes() },
+                    LinearLayout.LayoutParams(-2, dp(38)).apply { marginEnd = dp(6) })
+            }
+        }
+        fillScenes()
+        box.addView(TextView(this).apply {
+            text = "Vai só a imagem da cena: sem som e sem legenda."
+            setTextColor(Color.parseColor("#777A82")); textSize = 12f
+            setPadding(0, dp(12), 0, dp(4))
+        })
+        val d = MaterialAlertDialogBuilder(this).setTitle("Transmitindo na rede")
+            .setView(android.widget.ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Fechar", null)
+            .setNegativeButton("Finalizar") { _, _ -> engine?.stopLan(); toast("Transmissão na rede finalizada") }
+            .create()
+        shareRefresh = {
+            val l = engine?.lan
+            if (l == null) { if (d.isShowing) d.dismiss() } else {
+                val n = l.viewers
+                viewers.text = if (n == 0) "Aguardando aparelhos…" else if (n == 1) "1 aparelho assistindo" else "$n aparelhos assistindo"
+                if (lastIdx != Studio.currentIndex) fillScenes()
+            }
+        }
+        d.setOnDismissListener { shareRefresh = null }
+        shareRefresh?.invoke()
+        d.show()
     }
 
     private fun resize(l: Layer, f: Float) {
