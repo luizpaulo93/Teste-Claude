@@ -4,7 +4,8 @@ import { publicConfigProblem } from '@/lib/firebase/config';
 import { databaseConfigProblem } from '@/lib/db-config';
 
 // /.well-known: verificação do app Android (assetlinks.json) precisa abrir sem login
-const PUBLIC_PATHS = ['/login', '/auth', '/configurar', '/site', '/api/', '/.well-known/'];
+// /tela/: aparelho da sala (TV, projetor) assiste à tela do Estúdio pelo código, sem login
+const PUBLIC_PATHS = ['/login', '/auth', '/configurar', '/site', '/api/', '/.well-known/', '/tela/'];
 const SESSION_COOKIE = '__session';
 
 /**

@@ -12,6 +12,7 @@
   "dependencies": {
     "@fontsource/arimo": "5.2.8",
     "@sparticuz/chromium": "153.0.0",
+    "@types/qrcode": "^1.5.5",
     "@vercel/functions": "^3.10.4",
     "aws4fetch": "^1.0.20",
     "docx": "9.12.0",
@@ -27,6 +28,7 @@
     "pdfjs-dist": "6.5.438",
     "pg": "^8.23.1",
     "puppeteer-core": "25.14.0",
+    "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "server-only": "^0.0.1",

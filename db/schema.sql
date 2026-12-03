@@ -978,3 +978,24 @@ alter table mentoria_cards add column if not exists late_from date;
 -- ============================================================================
 alter table live_sessions add column if not exists yt_channel text not null default '';
 create index if not exists lives_youtube_idx on live_sessions (youtube_id);
+
+-- ============================================================================
+-- Versão 40: transmitir a tela do Estúdio para aparelhos da mesma rede (sem YouTube, sem gravar).
+-- screen_casts: cada compartilhamento (código curto do link/QR). screen_signals: combinação da
+-- ligação direta (oferta do aparelho que assiste → resposta do Estúdio); a imagem vai direto pela rede.
+-- ============================================================================
+create table if not exists screen_casts (
+  code text primary key,
+  live_id text not null,
+  created_at timestamptz not null default now(),
+  ended_at timestamptz
+);
+create table if not exists screen_signals (
+  id bigserial primary key,
+  code text not null,
+  peer text not null,
+  dir text not null,            -- up: oferta de quem assiste · down: resposta do Estúdio
+  sdp text not null,
+  created_at timestamptz not null default now()
+);
+create index if not exists screen_signals_idx on screen_signals (code, dir, peer);
