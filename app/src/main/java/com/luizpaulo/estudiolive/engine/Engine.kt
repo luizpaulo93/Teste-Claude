@@ -189,7 +189,7 @@ class Engine(private val ctx: Context) {
     private val identM = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private val viewport = IntArray(4)
 
-    private fun fbo(): IntArray {
+    private fun fbo(w: Int = BW, h: Int = BH): IntArray {
         val t = IntArray(1)
         GLES20.glGenTextures(1, t, 0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t[0])
@@ -197,7 +197,7 @@ class Engine(private val ctx: Context) {
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, BW, BH, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
         val f = IntArray(1)
         GLES20.glGenFramebuffers(1, f, 0)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, f[0])
@@ -221,6 +221,102 @@ class Engine(private val ctx: Context) {
     }
 
     /** Desenha a camada desfocada: renderiza numa textura menor, desfoca e devolve à cena. */
+    private val fbBinding = IntArray(1)
+
+    // ---------- Transições ----------
+    // Troca de cena: a cena anterior é "fotografada" e some suavemente sobre a nova.
+    // Mudança grande de posição/tamanho (ex.: botão de canto): a camada desliza até o lugar novo.
+
+    @Volatile var sceneKey: String = ""
+    /** Verdadeiro enquanto o dedo está arrastando/redimensionando na prévia (sem animação). */
+    @Volatile var interacting = false
+    private var lastSceneKey = ""
+    private var lastLayers: List<Layer> = emptyList()
+    private var snap: IntArray? = null
+    private var snapW = 0
+    private var snapH = 0
+    private var fadeStart = 0L
+    private val shownRect = HashMap<String, FloatArray>()
+    private val rectAnim = HashMap<String, FloatArray>()
+    private val rectStart = HashMap<String, Long>()
+    private val animRect = FloatArray(4)
+
+    private fun ease(t: Float): Float {
+        val k = t.coerceIn(0f, 1f)
+        return if (k < 0.5f) 4f * k * k * k else 1f - (-2f * k + 2f).let { it * it * it } / 2f
+    }
+
+    /** Detecta troca de cena e guarda a imagem da cena que está saindo. */
+    private fun checkSceneChange(layers: List<Layer>, now: Long) {
+        val key = sceneKey
+        if (key == lastSceneKey) { lastLayers = layers; return }
+        val prev = lastLayers
+        val first = lastSceneKey.isEmpty()
+        lastSceneKey = key
+        lastLayers = layers
+        if (first || prev.isEmpty()) return
+        try {
+            if (snap == null || snapW != canvasW || snapH != canvasH) {
+                snap?.let { GLES20.glDeleteFramebuffers(1, intArrayOf(it[0]), 0); GLES20.glDeleteTextures(1, intArrayOf(it[1]), 0) }
+                snap = fbo(canvasW, canvasH); snapW = canvasW; snapH = canvasH
+            }
+            val f = snap!!
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, f[0])
+            GLES20.glViewport(0, 0, snapW, snapH)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            drawScene(prev.filter { it.type != SourceType.CAPTIONS }, false, snapW.toFloat(), snapH.toFloat(), fade = false)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            fadeStart = now
+        } catch (e: Exception) {
+            Log.e(TAG, "transição", e)
+            fadeStart = 0L
+        }
+    }
+
+    /** Desenha a cena anterior por cima, sumindo (≈0,4 s). */
+    private fun drawFade(now: Long) {
+        if (fadeStart == 0L) return
+        val t = (now - fadeStart) / SCENE_FADE_NS.toFloat()
+        if (t >= 1f) { fadeStart = 0L; return }
+        val f = snap ?: return
+        val a = 1f - ease(t)
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        renderer.draw(false, f[1], 0f, 0f, 1f, 1f, identM, identM, 0, a, a, a, a)
+    }
+
+    /** Posição exibida da camada: desliza suavemente quando ela pula para outro lugar. */
+    private fun movedRect(l: Layer, now: Long): FloatArray {
+        val cur = shownRect.getOrPut(l.id) { floatArrayOf(l.x, l.y, l.w, l.h) }
+        var a = rectAnim[l.id]
+        val tx = a?.get(4) ?: cur[0]; val ty = a?.get(5) ?: cur[1]; val tw = a?.get(6) ?: cur[2]; val th = a?.get(7) ?: cur[3]
+        if (tx != l.x || ty != l.y || tw != l.w || th != l.h) {
+            val jump = maxOf(kotlin.math.abs(l.x - cur[0]), kotlin.math.abs(l.y - cur[1]), kotlin.math.abs(l.w - cur[2]), kotlin.math.abs(l.h - cur[3]))
+            if (jump > 0.03f && !interacting) {
+                a = floatArrayOf(cur[0], cur[1], cur[2], cur[3], l.x, l.y, l.w, l.h)
+                rectAnim[l.id] = a
+                rectStart[l.id] = now
+            } else {
+                rectAnim.remove(l.id)
+                cur[0] = l.x; cur[1] = l.y; cur[2] = l.w; cur[3] = l.h
+                a = null
+            }
+        }
+        if (a != null) {
+            val t = (now - (rectStart[l.id] ?: now)) / MOVE_NS.toFloat()
+            if (t >= 1f) {
+                rectAnim.remove(l.id)
+                cur[0] = a[4]; cur[1] = a[5]; cur[2] = a[6]; cur[3] = a[7]
+            } else {
+                val e = ease(t)
+                for (i in 0..3) cur[i] = a[i] + (a[4 + i] - a[i]) * e
+            }
+        }
+        animRect[0] = cur[0]; animRect[1] = cur[1]; animRect[2] = cur[2]; animRect[3] = cur[3]
+        return animRect
+    }
+
     private fun drawBlurred(l: Layer, s: Source, x: Float, y: Float, w: Float, h: Float, o: Float, rx: Float, ry: Float) {
         if (blurProg == 0) {
             blurProg = GlUtil.program(BLUR_VS, BLUR_FS)
@@ -229,6 +325,7 @@ class Engine(private val ctx: Context) {
         val a = blurA!!
         val b = blurB!!
         GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, viewport, 0)
+        GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, fbBinding, 0)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, a[0])
         GLES20.glViewport(0, 0, BW, BH)
         GLES20.glClearColor(0f, 0f, 0f, 0f)
@@ -240,7 +337,7 @@ class Engine(private val ctx: Context) {
             blurPass(a[1], b, r * k, 0f)
             blurPass(b[1], a, 0f, r * k)
         }
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbBinding[0])
         GLES20.glViewport(viewport[0], viewport[1], viewport[2], viewport[3])
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
@@ -270,18 +367,19 @@ class Engine(private val ctx: Context) {
             if (!editing) return
             p = 1f // na prévia, mostra apagadinho para você posicionar
         }
-        var x = l.x
-        var y = l.y
-        var w = l.w
-        var h = l.h
+        val r = movedRect(l, now)
+        var x = r[0]
+        var y = r[1]
+        var w = r[2]
+        var h = r[3]
         var o = l.opacity
         val showingPreviewGhost = l.temp && !tempShow.containsKey(l.id)
         if (l.temp && !showingPreviewGhost) {
             when (l.anim) {
-                "left" -> x -= (1f - p) * (l.x + l.w + 0.02f)
-                "right" -> x += (1f - p) * (1f - l.x + 0.02f)
-                "up" -> y += (1f - p) * (1f - l.y + 0.02f)
-                "zoom" -> { val k = 0.6f + 0.4f * p; x += l.w * (1f - k) / 2; y += l.h * (1f - k) / 2; w *= k; h *= k }
+                "left" -> x -= (1f - p) * (r[0] + r[2] + 0.02f)
+                "right" -> x += (1f - p) * (1f - r[0] + 0.02f)
+                "up" -> y += (1f - p) * (1f - r[1] + 0.02f)
+                "zoom" -> { val k = 0.6f + 0.4f * p; x += w * (1f - k) / 2; y += h * (1f - k) / 2; w *= k; h *= k }
             }
             o *= p
         }
@@ -428,6 +526,7 @@ class Engine(private val ctx: Context) {
         }
         val layers = program
         prepare(layers)
+        checkSceneChange(layers, now)
         // Prévia a 60 quadros/s (mais responsiva); gravação e live a 30.
         encodeTick = !encodeTick
         val lanO = lanOut
@@ -495,9 +594,10 @@ class Engine(private val ctx: Context) {
         GLES20.glDisable(GLES20.GL_BLEND)
     }
 
-    private fun drawScene(layers: List<Layer>, selection: Boolean, vpW: Float, vpH: Float) {
+    private fun drawScene(layers: List<Layer>, selection: Boolean, vpW: Float, vpH: Float, fade: Boolean = true) {
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        val now = System.nanoTime()
         for (l in layers) {
             if (!l.visible) continue
             val s = sources[l.sourceKey]
@@ -506,8 +606,9 @@ class Engine(private val ctx: Context) {
                 if (selection) drawPlaceholder(l, vpW, vpH)
                 continue
             }
-            drawLayer(l, s, System.nanoTime(), selection)
+            drawLayer(l, s, now, selection)
         }
+        if (fade) drawFade(now)
         if (selection) {
             // Contorno da cena (guia — não aparece na live nem na gravação)
             val ox = 1.5f / vpW
@@ -890,6 +991,8 @@ class Engine(private val ctx: Context) {
     companion object {
         const val FPS = 30
         const val PREVIEW_FPS = 60
+        private const val SCENE_FADE_NS = 420_000_000L
+        private const val MOVE_NS = 380_000_000L
 
         private const val BLUR_VS = """
 attribute vec2 aPos;

@@ -184,6 +184,15 @@ class LanShare(private val ctx: Context, private val onNeedKey: () -> Unit) {
         private val PORTS = 8080..8090
         private const val MAX_CLIENTS = 12
 
+        /** QR code (preto no branco) para o endereço. */
+        fun qr(text: String, size: Int): android.graphics.Bitmap {
+            val m = com.google.zxing.qrcode.QRCodeWriter().encode(text, com.google.zxing.BarcodeFormat.QR_CODE, size, size,
+                mapOf(com.google.zxing.EncodeHintType.MARGIN to 1))
+            val px = IntArray(size * size)
+            for (y in 0 until size) for (x in 0 until size) px[y * size + x] = if (m.get(x, y)) -0x1000000 else -0x1
+            return android.graphics.Bitmap.createBitmap(px, size, size, android.graphics.Bitmap.Config.ARGB_8888)
+        }
+
         /** IP do tablet na rede Wi-Fi (ou no roteador do próprio tablet). */
         fun localIp(): String? = try {
             NetworkInterface.getNetworkInterfaces().toList()

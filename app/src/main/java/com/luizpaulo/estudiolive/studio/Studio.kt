@@ -180,6 +180,7 @@ object Studio {
     private fun push(sources: Boolean) {
         val e = engine ?: return
         if (!::store.isInitialized) return
+        e.sceneKey = current().id
         e.program = current().layers
         e.selectedId = selectedId
         if (sources) e.syncSources(allLayers())

@@ -395,6 +395,7 @@ class StudioActivity : AppCompatActivity() {
             val ny = e.y / v.height
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    engine?.interacting = true
                     scaling = false; moved = false
                     downX = nx; downY = ny; lastX = nx; lastY = ny
                     val sel = Studio.selected()
@@ -428,6 +429,7 @@ class StudioActivity : AppCompatActivity() {
                     lastX = nx; lastY = ny
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    engine?.interacting = false
                     if (moved) Studio.save()
                     dragId = null
                     engine?.guideX = -1f
@@ -890,14 +892,6 @@ class StudioActivity : AppCompatActivity() {
         shareDialog()
     }
 
-    private fun qrBitmap(text: String, size: Int): android.graphics.Bitmap {
-        val m = com.google.zxing.qrcode.QRCodeWriter().encode(text, com.google.zxing.BarcodeFormat.QR_CODE, size, size,
-            mapOf(com.google.zxing.EncodeHintType.MARGIN to 1))
-        val px = IntArray(size * size)
-        for (y in 0 until size) for (x in 0 until size) px[y * size + x] = if (m[x, y]) Color.BLACK else Color.WHITE
-        return android.graphics.Bitmap.createBitmap(px, size, size, android.graphics.Bitmap.Config.ARGB_8888)
-    }
-
     /** IP + QR code para os outros aparelhos, troca de cena e botão de finalizar. */
     private fun shareDialog() {
         val e = engine ?: return
@@ -917,7 +911,7 @@ class StudioActivity : AppCompatActivity() {
         })
         if (url.startsWith("http")) {
             box.addView(ImageView(this).apply {
-                setImageBitmap(qrBitmap(url, 512))
+                setImageBitmap(com.luizpaulo.estudiolive.net.LanShare.qr(url, 512))
                 background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.WHITE) }
                 setPadding(dp(8), dp(8), dp(8), dp(8))
                 clipToOutline = true

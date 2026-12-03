@@ -54,6 +54,8 @@ class FloatingControls(private val svc: StudioService) {
     private lateinit var btnLive: ImageButton
     private lateinit var btnShare: ImageButton
     private lateinit var preview: SurfaceView
+    private lateinit var qrBox: LinearLayout
+    private var qrUrl: String? = null
     private lateinit var btnCc: TextView
     private val timerLabels = HashMap<String, TextView>()
     private var expanded = false
@@ -174,6 +176,16 @@ class FloatingControls(private val svc: StudioService) {
         head.addView(iconBtn(R.drawable.ic_close, true, "Recolher", 30) { setExpanded(false) })
         panel.addView(head)
 
+        // Toque no endereço (quando transmitindo na rede): mostra o QR code para os alunos.
+        status.setOnClickListener { toggleQr() }
+        qrBox = LinearLayout(svc).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
+            setPadding(0, dp(6), 0, dp(4))
+        }
+        panel.addView(qrBox, LinearLayout.LayoutParams(-1, -2))
+
         // Prévia da cena completa (exatamente o que vai para a gravação/live)
         preview = SurfaceView(svc).apply {
             setZOrderMediaOverlay(true)
@@ -202,6 +214,7 @@ class FloatingControls(private val svc: StudioService) {
             if (e.lan != null) e.stopLan()
             else if (com.luizpaulo.estudiolive.net.LanShare.localIp() == null) android.widget.Toast.makeText(svc, "Conecte o tablet a um Wi-Fi", android.widget.Toast.LENGTH_SHORT).show()
             else if (!e.startLan()) android.widget.Toast.makeText(svc, "Não foi possível transmitir na rede", android.widget.Toast.LENGTH_SHORT).show()
+            else ui.postDelayed({ if (qrBox.visibility != View.VISIBLE) toggleQr() }, 300)
         }
         btnCc = chip("CC", false) { svc.setCaptions(!Captions.enabled) }
         val open = iconBtn(R.drawable.ic_full, true, "Abrir o app") {
@@ -247,6 +260,33 @@ class FloatingControls(private val svc: StudioService) {
             preview.layoutParams = (preview.layoutParams as LinearLayout.LayoutParams).apply { height = previewH() }
             build()
         }
+        layoutWindow()
+    }
+
+    private fun toggleQr() {
+        val url = svc.engine.lanUrl
+        if (qrBox.visibility == View.VISIBLE || url == null) { hideQr(); return }
+        qrBox.removeAllViews()
+        qrBox.addView(ImageView(svc).apply {
+            setImageBitmap(com.luizpaulo.estudiolive.net.LanShare.qr(url, 480))
+            background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.WHITE) }
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setOnClickListener { hideQr() }
+        }, LinearLayout.LayoutParams(dp(200), dp(200)))
+        qrBox.addView(TextView(svc).apply {
+            text = url.removePrefix("http://")
+            textSize = 18f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0)
+        })
+        qrUrl = url
+        qrBox.visibility = View.VISIBLE
+        layoutWindow()
+    }
+
+    private fun hideQr() {
+        if (qrBox.visibility == View.GONE) return
+        qrBox.visibility = View.GONE
+        qrUrl = null
         layoutWindow()
     }
 
@@ -374,10 +414,11 @@ class FloatingControls(private val svc: StudioService) {
                         }
                     }
                     override fun onStartTrackingTouch(sb: SeekBar) {
+                        svc.engine.interacting = true
                         // O canto é decidido no início do gesto e não muda durante o arraste.
                         Studio.current().layers.firstOrNull { it.id == cam.id }?.let { r = right(it); b = bottom(it) }
                     }
-                    override fun onStopTrackingTouch(sb: SeekBar) { Studio.save() }
+                    override fun onStopTrackingTouch(sb: SeekBar) { svc.engine.interacting = false; Studio.save() }
                 })
             }, LinearLayout.LayoutParams(0, -2, 1f))
             body.addView(row)
@@ -439,21 +480,23 @@ class FloatingControls(private val svc: StudioService) {
         if (root == null) return
         val e = svc.engine
         val rec = e.recorder != null
-        val live = e.rtmp != null || e.lan != null
-        ring.setStroke(dp(if (rec || live) 3 else 2), Color.parseColor(if (rec || live) "#FF4D4F" else "#55FFFFFF"))
+        val live = e.rtmp != null
+        val busy = rec || live || e.lan != null
+        ring.setStroke(dp(if (busy) 3 else 2), Color.parseColor(if (busy) "#FF4D4F" else "#55FFFFFF"))
         if (!expanded) return
         btnRec.setImageResource(if (rec) R.drawable.ic_stop else R.drawable.ic_rec)
         btnLive.setImageResource(if (live) R.drawable.ic_live_stop else R.drawable.ic_live)
         btnLive.imageTintList = if (live) null else ColorStateList.valueOf(Color.WHITE)
         val lanOn = e.lan != null
+        if (!lanOn && qrUrl != null) hideQr()
         btnShare.imageTintList = ColorStateList.valueOf(if (lanOn) Color.BLACK else Color.WHITE)
         (btnShare.background as? GradientDrawable)?.setColor(Color.parseColor(if (lanOn) "#FFD54F" else "#2A2D35"))
         btnShare.contentDescription = if (lanOn) "Finalizar transmissão na rede" else "Transmitir para a rede"
         val cc = Captions.enabled
         btnCc.setTextColor(if (cc) Color.BLACK else Color.WHITE)
         (btnCc.background as? GradientDrawable)?.setColor(Color.parseColor(if (cc) "#FFD54F" else "#2A2D35"))
-        status.text = e.statusText() ?: "Pronto"
-        status.setTextColor(Color.parseColor(if (rec || live) "#FF6B6E" else "#9A9DA6"))
+        status.text = (e.statusText() ?: "Pronto") + if (lanOn && qrUrl == null) "   ▸ QR" else ""
+        status.setTextColor(Color.parseColor(if (busy) "#FF6B6E" else "#9A9DA6"))
         val layers = Studio.current().layers
         for ((id, tv) in timerLabels) {
             val l = layers.firstOrNull { it.id == id } ?: continue
