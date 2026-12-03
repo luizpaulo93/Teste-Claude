@@ -148,12 +148,30 @@ class StudioService : Service() {
     }
 
     /** Fechou o app pela lista de recentes: encerra tudo (salva a gravação) e some a janelinha. */
+    /**
+     * Fechou o app pelos recentes: encerra gravação/live/rede, câmera, microfone, captura
+     * de tela e legendas na hora, e depois o processo — nada fica rodando em segundo plano.
+     */
     override fun onTaskRemoved(rootIntent: Intent?) {
-        hideOverlays()
-        engine.stopStream()
-        engine.stopRecording()
+        shutdown()
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
         stopSelf()
         super.onTaskRemoved(rootIntent)
+        android.os.Handler(mainLooper).postDelayed({ android.os.Process.killProcess(android.os.Process.myPid()) }, 1500)
+    }
+
+    private var closed = false
+
+    private fun shutdown() {
+        if (closed) return
+        closed = true
+        try { hideOverlays() } catch (_: Exception) {}
+        try { captions.stop() } catch (_: Exception) {}
+        try { wake?.release() } catch (_: Exception) {}
+        try { wifi?.release() } catch (_: Exception) {}
+        instance = null
+        Studio.engine = null
+        try { engine.release() } catch (_: Exception) {}
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -163,13 +181,7 @@ class StudioService : Service() {
     }
 
     override fun onDestroy() {
-        try { captions.stop() } catch (_: Exception) {}
-        try { wake?.release() } catch (_: Exception) {}
-        try { wifi?.release() } catch (_: Exception) {}
-        hideOverlays()
-        instance = null
-        Studio.engine = null
-        engine.release()
+        shutdown()
         super.onDestroy()
     }
 

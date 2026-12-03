@@ -103,19 +103,34 @@ class CameraService : Service() {
         return START_NOT_STICKY
     }
 
-    /** Fechou o app pelos recentes: se não estiver ligado ao estúdio, encerra. Se estiver, continua (não derruba a live). */
+    /**
+     * Fechou o app pelos recentes (arrastou a aba): para TUDO na hora — câmera, microfone,
+     * rede, wake lock — e encerra o processo, para não gastar bateria em segundo plano.
+     * Minimizar (botão início / voltar) continua funcionando normalmente.
+     */
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (!connected) stopSelf()
+        shutdown()
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+        stopSelf()
         super.onTaskRemoved(rootIntent)
+        android.os.Handler(mainLooper).postDelayed({ android.os.Process.killProcess(android.os.Process.myPid()) }, 800)
     }
 
-    override fun onDestroy() {
+    private var closed = false
+
+    private fun shutdown() {
+        if (closed) return
+        closed = true
         running = false
         instance = null
         try { announcer.stop() } catch (_: Exception) {}
-        sender.release()
+        try { sender.release() } catch (_: Exception) {}
         try { wake?.release() } catch (_: Exception) {}
         try { wifi?.release() } catch (_: Exception) {}
+    }
+
+    override fun onDestroy() {
+        shutdown()
         super.onDestroy()
     }
 
