@@ -1,11 +1,11 @@
 import 'server-only';
 import { revalidatePath, revalidateTag } from 'next/cache';
 import { newId, sql } from '@/lib/db';
-import { listChannels, tokenFor, ytAs, type YoutubeChannel } from '@/lib/youtube';
+import { listChannels, markConnected, tokenFor, ytAs, type YoutubeChannel } from '@/lib/youtube';
 
 /**
- * Lives do YouTube na plataforma, sozinhas: qualquer live agendada ou no ar em qualquer canal conectado
- * (canal 1 ou canal 2 da conta) aparece em Ao vivo do admin. Chegam escondidas dos alunos: o admin libera
+ * Lives do YouTube na plataforma, sozinhas: as que estão no ar e as gravadas desde que o canal foi conectado
+ * (canal 1 ou canal 2 da conta) aparecem em Ao vivo do admin. Chegam escondidas dos alunos: o admin libera
  * escolhendo turmas ou mentoria (e põe os PDFs). Depois disso a plataforma só acompanha o status
  * (agendada → no ar → encerrada); título, público e PDFs ficam como o admin deixou.
  * Lives criadas pelo próprio Estúdio da plataforma não são mexidas aqui.
@@ -38,14 +38,23 @@ const coverOf = (b: Broadcast) => {
   return t.maxres?.url || t.standard?.url || t.high?.url || t.medium?.url || '';
 };
 
+/**
+ * Lives do canal que entram na plataforma: as que estão no ar e as já gravadas desde que o canal foi
+ * conectado (as agendadas só entram quando começam; as antigas, de antes da conexão, ficam de fora).
+ */
 async function broadcastsOf(ch: YoutubeChannel) {
   const token = await tokenFor(ch);
-  const list = async (status: 'active' | 'upcoming') =>
+  const since = ch.connected_at ?? (await markConnected(ch));
+  const list = async (status: 'active' | 'completed') =>
     (
       await ytAs<{ items?: Broadcast[] }>(token, `/liveBroadcasts?part=snippet,status&broadcastStatus=${status}&broadcastType=all&maxResults=50`)
     ).items ?? [];
-  const [active, upcoming] = await Promise.all([list('active'), list('upcoming')]);
-  return { token, items: [...active, ...upcoming] };
+  const [active, completed] = await Promise.all([list('active'), list('completed')]);
+  const recent = completed.filter((b) => {
+    const t = Date.parse(b.snippet?.actualStartTime || b.snippet?.actualEndTime || '');
+    return Number.isFinite(t) && t >= since;
+  });
+  return { token, items: [...active, ...recent] };
 }
 
 /** Lives já trazidas deste canal que sumiram de "no ar/agendadas": pergunta ao YouTube se terminaram. */
@@ -106,7 +115,6 @@ export async function syncYoutubeLives({ force = false, gapMs = EVERY_MS } = {})
         const starts = b.snippet?.actualStartTime || b.snippet?.scheduledStartTime || new Date().toISOString();
         const row = known.get(b.id);
         if (!row) {
-          if (st === 'ended') continue;
           await sql.exec(
             `insert into live_sessions (id, title, description, youtube_id, cover_url, starts_at, status, show_replay, chat_enabled, is_published, audience, yt_channel)
              values ($1, $2, $3, $4, $5, $6, $7, true, true, false, '{}', $8)`,

@@ -29,6 +29,7 @@ export default async function StudioPage({ params }: { params: Promise<{ id: str
       <h1 className="text-xl font-semibold tracking-tight text-ink sm:text-2xl">{live.title}</h1>
       <Studio
         liveId={live.id}
+        youtubeId={live.youtube_id}
         live={live.status === 'live'}
         materials={live.materials ?? []}
         pdfPanel={

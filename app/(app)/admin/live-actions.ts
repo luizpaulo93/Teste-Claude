@@ -511,7 +511,7 @@ export async function pollStudio(
     if (cmd) await sql.exec(`update live_devices set cmd = null where live_id = $1 and device = $2`, [id, dev]);
   }
   const [live, row, signals, devices, pv] = await Promise.all([
-    sql.one<{ status: string; materials: LessonMaterial[] | null }>(`select status, materials from live_sessions where id = $1`, [id]),
+    sql.one<{ status: string; materials: LessonMaterial[] | null; youtube_id: string }>(`select status, materials, youtube_id from live_sessions where id = $1`, [id]),
     studioRow(id),
     // combinação da ligação direta com outro aparelho (entregue uma vez só)
     device
@@ -534,6 +534,8 @@ export async function pollStudio(
   const at = row?.lease_at ? new Date(row.lease_at).getTime() : 0;
   return {
     status: live.status as 'scheduled' | 'live' | 'ended',
+    /** vídeo da live no YouTube (o que os alunos veem) */
+    youtubeId: live.youtube_id ?? '',
     holder: row?.lease ? { device: row.device, label: row.label, fresh: Date.now() - at < HOLDER_STALE_MS } : null,
     state: row?.state ?? {},
     rev: row?.rev ?? 0,

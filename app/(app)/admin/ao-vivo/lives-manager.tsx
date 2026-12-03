@@ -426,8 +426,8 @@ function YoutubeCard({ yt }: { yt: YoutubeState }) {
             ))}
           </ul>
           <p className="text-xs text-muted">
-            Toda live agendada ou no ar nesses canais aparece aqui sozinha (em até 3 minutos), escondida dos alunos até você escolher as turmas ou a
-            mentoria.
+            As lives no ar nesses canais e as já gravadas desde que o canal foi conectado aparecem aqui sozinhas (em até 3 minutos),
+            escondidas dos alunos até você escolher as turmas ou a mentoria.
           </p>
           <div className="flex flex-wrap gap-2">
             <ActionButton

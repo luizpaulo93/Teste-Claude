@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  ChevronDown,
   AppWindow,
   Eraser,
   Hand,
@@ -186,6 +187,7 @@ type StudioPoll = Awaited<ReturnType<typeof pollStudio>>;
 
 export function Studio({
   liveId,
+  youtubeId = '',
   live,
   ready,
   hint,
@@ -194,6 +196,8 @@ export function Studio({
   pdfPanel,
 }: {
   liveId: string;
+  /** vídeo da live no YouTube (o que os alunos veem) */
+  youtubeId?: string;
   live: boolean;
   ready: boolean;
   hint: string;
@@ -357,6 +361,33 @@ export function Studio({
   const stageLabel = (liveHolderDev ? remote?.holder?.label : remote?.stage?.label) ?? '';
   const light = !onAir && !armed && (!remote || (stageDev !== '' && stageDev !== device.current.id));
   const viewing = Boolean(mirrorStream) && !onAir && light;
+  // live no ar por outro aparelho ou outro app (YouTube, OBS…): este mostra a live de verdade, como os alunos veem.
+  // Ao assumir ("Transmitir deste aparelho"), volta a mostrar a câmera e o microfone escolhidos aqui.
+  const ytId = remote?.youtubeId || youtubeId;
+  const [ownCam, setOwnCam] = useState(false);
+  // assumiu a transmissão: na próxima vez que outro aparelho transmitir, volta a mostrar a live
+  useEffect(() => {
+    if (onAir) setOwnCam(false);
+  }, [onAir]);
+  /** menu dos controles (celular/tablet): fecha ao tocar fora dele */
+  const [ctlOpen, setCtlOpen] = useState(false);
+  const ctlHead = useRef<HTMLButtonElement>(null);
+  const ctlA = useRef<HTMLDivElement>(null);
+  const ctlB = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!ctlOpen) return;
+    const away = (e: PointerEvent) => {
+      const t = e.target as Node | null;
+      if (!t || !document.body.contains(t)) return;
+      // dentro do menu, no cabeçalho ou numa janela aberta por ele (seletor, aviso): não fecha
+      if ([ctlHead.current, ctlA.current, ctlB.current].some((el) => el?.contains(t))) return;
+      if ((t as Element).closest?.('[role="dialog"],[role="alertdialog"]')) return;
+      setCtlOpen(false);
+    };
+    document.addEventListener('pointerdown', away);
+    return () => document.removeEventListener('pointerdown', away);
+  }, [ctlOpen]);
+  const watchYt = !onAir && liveOn && Boolean(ytId) && !viewing && !ownCam;
   // o aparelho que só controla sempre mostra a imagem do principal
   const wantMirrorRef = useRef(true);
 
@@ -2614,6 +2645,25 @@ export function Studio({
                 aria-label="Imagem da live"
                 className={cn('pointer-events-none absolute inset-0 size-full bg-black object-contain', (!viewing || touching) && 'hidden', viewing && !mirrorOk && previewSrc && 'opacity-0')}
               />
+              {/* a live como os alunos veem (quando quem transmite é outro aparelho ou outro app) */}
+              {watchYt && (
+                <iframe
+                  key={ytId}
+                  title="A live no YouTube"
+                  src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(ytId)}?autoplay=1&mute=1&playsinline=1&rel=0&modestbranding=1`}
+                  allow="autoplay; encrypted-media; picture-in-picture"
+                  className="absolute inset-0 z-20 size-full border-0 bg-black"
+                />
+              )}
+              {!onAir && liveOn && Boolean(ytId) && !viewing && (
+                <button
+                  type="button"
+                  onClick={() => setOwnCam((v) => !v)}
+                  className="absolute bottom-2 left-2 z-30 rounded-md bg-black/70 px-2.5 py-1.5 text-[11px] font-semibold text-white backdrop-blur"
+                >
+                  {ownCam ? 'Ver a live' : 'Ver a câmera deste aparelho'}
+                </button>
+              )}
               {/* Quadradinho da câmera: arraste para qualquer lugar; toque para mudar o tamanho (não aparece na live) */}
               {(scene === 'both' || (scene === 'pdf' && pip)) && (camTrack.current || light) && (
                 <div ref={pipArea} className="pointer-events-none absolute inset-0">
@@ -3051,6 +3101,28 @@ export function Studio({
           </button>
         )}
 
+        {/* Controles da live (celular/tablet): ficam num menu que abre ao tocar e fecha ao tocar fora ou no cabeçalho */}
+        {mobile && !full && (
+          <button
+            ref={ctlHead}
+            type="button"
+            onClick={() => setCtlOpen((v) => !v)}
+            aria-expanded={ctlOpen}
+            className="flex w-full items-center gap-2.5 rounded-xl border border-line bg-surface px-3.5 py-3 text-left"
+          >
+            <Settings2 className="size-4 shrink-0 text-muted" />
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-semibold text-ink">Controles da live</span>
+              <span className="block truncate text-[11px] text-muted">
+                {onAir ? `No ar deste aparelho · ${clock(status?.seconds ?? 0)}` : liveOn ? 'No ar por outro aparelho' : 'Fora do ar'} ·{' '}
+                {scene === 'pdf' ? 'PDF + câmera' : scene === 'camera' ? 'Câmera' : 'Tela'}
+              </span>
+            </span>
+            {status?.state === 'error' && <span className="size-2 shrink-0 rounded-full bg-danger" aria-label="Erro" />}
+            <ChevronDown className={cn('size-4 shrink-0 text-muted transition-transform', ctlOpen && 'rotate-180')} />
+          </button>
+        )}
+        <div ref={ctlA} className={mobile && !full && !ctlOpen ? 'hidden' : 'contents'}>
         {/* Cenas */}
         <div className={cn('grid gap-2', canShare ? 'grid-cols-4' : 'grid-cols-2')}>
           {SCENES.filter((s) => canShare || !s.desktop).map((s) => (
@@ -3179,9 +3251,10 @@ export function Studio({
           </p>
         )}
         {status?.state === 'error' && <p className="rounded-xl border border-danger/30 bg-danger/10 p-3 text-sm text-danger">{status.message}</p>}
+        </div>
       </div>
 
-      <div className="order-2 space-y-3 lg:col-start-2 lg:row-start-2">
+      <div ref={ctlB} className={cn('order-2 space-y-3 lg:col-start-2 lg:row-start-2', mobile && !full && !ctlOpen && 'hidden')}>
         {/* Iniciar/encerrar logo abaixo do chat, antes das configurações */}
         {onAir ? (
           <button type="button" onClick={() => void endLive()} disabled={busy} className={buttonClass('secondary', 'lg', 'w-full')}>

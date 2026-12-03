@@ -22,6 +22,8 @@ export interface YoutubeAccount {
   stream_key?: string;
   /** outros canais conectados (ex.: canal 2 da mesma conta Google); o principal fica nos campos acima */
   channels?: YoutubeChannel[];
+  /** quando o canal principal foi conectado (lives gravadas antes disso não entram) */
+  connected_at?: number;
 }
 
 /** Um canal conectado (cada canal do YouTube tem a sua autorização) */
@@ -33,6 +35,8 @@ export interface YoutubeChannel {
   expires_at?: number;
   /** principal: onde o Estúdio cria as lives */
   main?: boolean;
+  /** quando foi conectado: lives gravadas antes disso não entram na plataforma */
+  connected_at?: number;
 }
 
 // Tira espaços e aspas colados por engano junto com as chaves na Vercel
@@ -129,6 +133,7 @@ export async function listChannels(): Promise<YoutubeChannel[]> {
       refresh_token: acc.refresh_token,
       access_token: acc.access_token,
       expires_at: acc.expires_at,
+      connected_at: acc.connected_at,
       main: true,
     });
   for (const c of acc.channels ?? []) if (c.refresh_token && !out.some((o) => o.channel_id === c.channel_id)) out.push({ ...c, main: false });
@@ -153,14 +158,16 @@ export async function addChannel(tok: { refresh_token?: string; access_token: st
   const acc = await getAccount();
   const t = { access_token: tok.access_token, expires_at: Date.now() + (tok.expires_in ?? 3600) * 1000 };
   if (!acc.refresh_token || acc.channel_id === ch.channel_id) {
-    await saveAccount({ ...(tok.refresh_token ? { refresh_token: tok.refresh_token } : {}), ...t, ...ch });
+    // canal novo: conta a partir de agora; o mesmo canal de novo mantém a data da primeira conexão
+    const since = acc.refresh_token && acc.connected_at ? acc.connected_at : Date.now();
+    await saveAccount({ ...(tok.refresh_token ? { refresh_token: tok.refresh_token } : {}), ...t, ...ch, connected_at: since });
     return 'main' as const;
   }
   const others = (acc.channels ?? []).filter((c) => c.channel_id !== ch.channel_id);
   const old = (acc.channels ?? []).find((c) => c.channel_id === ch.channel_id);
   const refresh_token = tok.refresh_token || old?.refresh_token;
   if (!refresh_token) throw new Error('token:sem-refresh:Conecte de novo e aceite todas as permissões.');
-  await saveAccount({ channels: [...others, { ...ch, refresh_token, ...t }] });
+  await saveAccount({ channels: [...others, { ...ch, refresh_token, ...t, connected_at: old?.connected_at ?? Date.now() }] });
   return 'extra' as const;
 }
 
@@ -174,11 +181,21 @@ export async function removeChannel(channelId: string) {
       refresh_token: next?.refresh_token ?? '',
       access_token: next?.access_token ?? '',
       expires_at: next?.expires_at,
+      connected_at: next?.connected_at,
       channel_id: next?.channel_id ?? '',
       channel_title: next?.channel_title ?? '',
       channels: rest,
     });
   } else await saveAccount({ channels: others });
+}
+
+/** Canal conectado antes desta regra (sem data): passa a contar a partir de agora. */
+export async function markConnected(ch: YoutubeChannel) {
+  const at = Date.now();
+  const acc = await getAccount();
+  if (ch.main) await saveAccount({ connected_at: at });
+  else await saveAccount({ channels: (acc.channels ?? []).map((c) => (c.channel_id === ch.channel_id ? { ...c, connected_at: at } : c)) });
+  return at;
 }
 
 /** Chamada à API com o token de um canal específico. */
