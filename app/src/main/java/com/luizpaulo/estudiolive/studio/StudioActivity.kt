@@ -1557,9 +1557,12 @@ class StudioActivity : AppCompatActivity() {
         box.addView(loop); box.addView(restart); box.addView(next)
         box.addView(label("Volume do vídeo na gravação/live")); box.addView(vol)
         dialog("Vídeo", box) {
-            Studio.updateLayer(l.id) {
+            val f: (Layer) -> Layer = {
                 it.copy(loop = loop.isChecked, restart = restart.isChecked, onEnd = if (next.isChecked && !loop.isChecked) "next" else "", volume = vol.progress / 100f)
             }
+            Studio.updateLayer(l.id, f = f)
+            // Repetir/volume valem para o vídeo nos dois formatos (é o mesmo vídeo tocando)
+            Studio.linkedIn(!Studio.editV, l)?.let { Studio.updateLayerFor(it.id, !Studio.editV, f = f) }
         }
     }
 

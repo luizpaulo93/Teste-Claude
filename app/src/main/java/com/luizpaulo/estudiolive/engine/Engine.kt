@@ -459,11 +459,14 @@ class Engine(private val ctx: Context) {
         if (changed) {
             lastProgram = layersH
             lastProgramV = layersV
-            val onAir = layers.filter { it.type == SourceType.VIDEO && it.visible }.associateBy { it.sourceKey }
+            // O mesmo vídeo pode estar nos dois formatos (cópias): repete se qualquer um pedir,
+            // e o volume é o maior entre eles.
+            val onAir = layers.filter { it.type == SourceType.VIDEO && it.visible }.groupBy { it.sourceKey }
             for ((k, s) in sources) {
                 if (s !is VideoSource) continue
-                val l = onAir[k]
-                s.setActive(l != null, l?.loop ?: true, l?.restart ?: true, l?.volume ?: 1f)
+                val ls = onAir[k]
+                if (ls == null) { s.setActive(false, true, true, 1f); continue }
+                s.setActive(true, ls.any { it.loop }, ls.first().restart, ls.maxOf { it.volume })
             }
         }
     }

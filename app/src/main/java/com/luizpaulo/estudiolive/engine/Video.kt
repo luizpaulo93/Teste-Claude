@@ -106,7 +106,13 @@ class VideoSource(private val ctx: Context, private val uri: String) : OesSource
                 p.setMediaItem(MediaItem.fromUri(Uri.parse(uri)))
                 p.addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(state: Int) {
-                        if (state == Player.STATE_ENDED) onEnded?.invoke()
+                        if (state == Player.STATE_ENDED) {
+                            if (wantLoop && active) {
+                                // Repetir: volta ao início e continua
+                                p.seekTo(0)
+                                p.play()
+                            } else onEnded?.invoke()
+                        }
                         report(p)
                     }
 
@@ -165,8 +171,12 @@ class VideoSource(private val ctx: Context, private val uri: String) : OesSource
     private var pending: Triple<Boolean, Boolean, Boolean>? = null
     private var wantMute = false
 
+    @Volatile private var wantLoop = true
+
     private fun apply(p: ExoPlayer, on: Boolean, loop: Boolean, restart: Boolean) {
+        wantLoop = loop
         p.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        if (on && active && loop && p.playbackState == Player.STATE_ENDED) { p.seekTo(0); p.play() }
         if (on && !active) {
             if (restart || p.playbackState == Player.STATE_ENDED) p.seekTo(0)
             p.playWhenReady = true
@@ -183,7 +193,7 @@ class VideoSource(private val ctx: Context, private val uri: String) : OesSource
             val p = player ?: return@post
             if (!active) return@post
             if (p.playbackState == Player.STATE_IDLE) p.prepare()
-            if (p.playbackState == Player.STATE_ENDED && p.repeatMode == Player.REPEAT_MODE_ONE) p.seekTo(0)
+            if (p.playbackState == Player.STATE_ENDED && wantLoop) { p.seekTo(0); p.play() }
             if (!p.playWhenReady) p.play()
             report(p)
         }
