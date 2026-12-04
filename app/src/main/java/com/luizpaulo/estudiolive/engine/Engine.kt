@@ -583,7 +583,8 @@ class Engine(private val ctx: Context) {
                     GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
                     drawSolo(solo)
                 } else {
-                    GLES20.glClearColor(0f, 0f, 0f, 1f)
+                    // Janelinha: fundo da cor do painel, para cada tela (16:9 / 9:16) aparecer recortada
+                    if (key == FLOAT) GLES20.glClearColor(0.082f, 0.09f, 0.11f, 1f) else GLES20.glClearColor(0f, 0f, 0f, 1f)
                     GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
                     // Tela do app: os formatos ligados lado a lado. Janelinha: o formato em edição.
                     for (r in previewRegions(p.w, p.h, fm)) {
@@ -591,7 +592,11 @@ class Engine(private val ctx: Context) {
                         drawV = r.vertical
                         val edit = key == MAIN && showSelection
                         val sel = edit && r.vertical == (if (fm == "hv") editV else fm == "v")
-                        drawScene(if (r.vertical) vLayers else layers, sel, r.w.toFloat(), r.h.toFloat(), editing = edit)
+                        if (key == FLOAT) {
+                            GLES20.glEnable(GLES20.GL_BLEND)
+                            renderer.solid(0f, 0f, 1f, 1f, 0f, 0f, 0f, 1f)
+                        }
+                        drawScene(if (r.vertical) vLayers else layers, sel, r.w.toFloat(), r.h.toFloat(), editing = edit, outline = key == FLOAT)
                         drawV = false
                     }
                 }
@@ -630,7 +635,7 @@ class Engine(private val ctx: Context) {
      * [editing] = prévia do app (mostra fontes ainda sem imagem, elementos escondidos em fantasma
      * e o contorno de cada elemento); [selection] = este é o formato em edição (alças).
      */
-    private fun drawScene(layers: List<Layer>, selection: Boolean, vpW: Float, vpH: Float, fade: Boolean = true, editing: Boolean = selection) {
+    private fun drawScene(layers: List<Layer>, selection: Boolean, vpW: Float, vpH: Float, fade: Boolean = true, editing: Boolean = selection, outline: Boolean = false) {
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
         val now = System.nanoTime()
@@ -639,12 +644,21 @@ class Engine(private val ctx: Context) {
             val s = sources[l.sourceKey]
             if (s == null || !s.ready) {
                 // Só na prévia: mostra onde a fonte vai aparecer enquanto não há imagem.
-                if (editing) drawPlaceholder(l, vpW, vpH)
+                if (editing || outline) drawPlaceholder(l, vpW, vpH)
                 continue
             }
             drawLayer(l, s, now, editing)
         }
         if (fade) drawFade(now)
+        if (outline) {
+            // Miniatura: borda da tela para acompanhar os dois formatos
+            val ox = 1.5f / vpW
+            val oy = 1.5f / vpH
+            renderer.solid(0f, 0f, 1f, oy, 1f, 1f, 1f, 0.35f)
+            renderer.solid(0f, 1f - oy, 1f, oy, 1f, 1f, 1f, 0.35f)
+            renderer.solid(0f, 0f, ox, 1f, 1f, 1f, 1f, 0.35f)
+            renderer.solid(1f - ox, 0f, ox, 1f, 1f, 1f, 1f, 0.35f)
+        }
         if (editing) {
             // Contorno discreto de cada elemento (onde está cada coisa, nos dois formatos)
             val ox = 1f / vpW
