@@ -123,6 +123,8 @@ class Engine(private val ctx: Context) {
                 val s = createSource(l) ?: continue
                 try { s.start() } catch (e: Exception) { Log.e(TAG, "fonte $k", e) }
                 sources[k] = s
+                // Vídeo novo: reavalia no próximo quadro se ele deve tocar (a cena já pode estar no ar)
+                if (s is VideoSource) lastProgram = null
             }
         }
     }

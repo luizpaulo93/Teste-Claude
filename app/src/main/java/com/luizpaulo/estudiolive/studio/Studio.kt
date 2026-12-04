@@ -208,6 +208,17 @@ object Studio {
         other.scenes[other.current] = sc.copy(layers = if (atBottom) listOf(c) + sc.layers else sc.layers + c)
     }
 
+    /** Troca o arquivo de um elemento em todas as cenas dos dois formatos (cópia salva no app). */
+    fun replaceParam(old: String, new: String) {
+        if (!::storeH.isInitialized) return
+        for (st in listOf(storeH, storeV)) for (i in st.scenes.indices) {
+            val sc = st.scenes[i]
+            if (sc.layers.none { it.param == old }) continue
+            st.scenes[i] = sc.copy(layers = sc.layers.map { if (it.param == old) it.copy(param = new) else it })
+        }
+        commit(sources = true)
+    }
+
     /** "Reaproveitar": copia o elemento para a cena atual do outro formato. */
     fun reuseInOther(id: String) {
         val l = current().layers.firstOrNull { it.id == id } ?: return

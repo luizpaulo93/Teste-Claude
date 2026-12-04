@@ -132,7 +132,7 @@ class StudioActivity : AppCompatActivity() {
     }
 
     private val imagePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) addImage(uri)
+        if (uri != null) importMedia(uri) { addImage(it) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -234,6 +234,7 @@ class StudioActivity : AppCompatActivity() {
         if (svc == null) { ui.postDelayed({ waitEngine() }, 60); return }
         engine = svc.engine
         applyFormats(Prefs.formats(this))
+        protectOldMedia()
         holderSurface?.let { engine?.setPreview(it.surface, surfW, surfH) }
         refresh()
     }
@@ -1252,7 +1253,56 @@ class StudioActivity : AppCompatActivity() {
     private var pendingMediaBg = false
     private var pendingChroma = false
     private val mediaPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) addMedia(uri, pendingMediaBg)
+        if (uri != null) {
+            val bg = pendingMediaBg
+            importMedia(uri) { local -> addMedia(local, bg) }
+        }
+    }
+
+    /**
+     * Guarda uma cópia do vídeo/imagem dentro do app: se o arquivo for apagado da galeria,
+     * a cena continua funcionando.
+     */
+    private fun importMedia(uri: Uri, done: (Uri) -> Unit) {
+        try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+        if (uri.scheme == "file") { done(uri); return }
+        toast("Salvando no app…")
+        Thread {
+            val local = copyToApp(uri)
+            runOnUiThread {
+                if (local == null) toast("Não consegui salvar uma cópia; usando o arquivo original.")
+                done(local ?: uri)
+            }
+        }.start()
+    }
+
+    private fun copyToApp(uri: Uri): Uri? = try {
+        val dir = java.io.File(filesDir, "media").apply { mkdirs() }
+        val mime = contentResolver.getType(uri) ?: ""
+        val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: if (mime.startsWith("video")) "mp4" else "jpg"
+        val f = java.io.File(dir, "m_" + Integer.toHexString(uri.toString().hashCode()) + "." + ext)
+        if (!f.exists() || f.length() == 0L) {
+            val tmp = java.io.File(dir, f.name + ".tmp")
+            contentResolver.openInputStream(uri)!!.use { inp -> tmp.outputStream().use { inp.copyTo(it, 1 shl 16) } }
+            tmp.renameTo(f)
+        }
+        Uri.fromFile(f)
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Cenas antigas: copia para o app os vídeos/imagens que ainda apontam para a galeria. */
+    private fun protectOldMedia() {
+        val olds = Studio.allLayers()
+            .filter { (it.type == SourceType.VIDEO || it.type == SourceType.IMAGE) && it.param.startsWith("content://") }
+            .map { it.param }.distinct()
+        if (olds.isEmpty()) return
+        Thread {
+            for (p in olds) {
+                val local = copyToApp(Uri.parse(p)) ?: continue
+                runOnUiThread { Studio.replaceParam(p, local.toString()) }
+            }
+        }.start()
     }
 
     private fun addMedia(uri: Uri, asBackground: Boolean) {
