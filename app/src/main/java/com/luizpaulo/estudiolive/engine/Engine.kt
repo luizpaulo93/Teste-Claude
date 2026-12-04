@@ -925,9 +925,17 @@ class Engine(private val ctx: Context) {
         if (!share.start()) return false
         return try {
             val bps = if (canvasH >= 1080) 9_000_000 else 5_000_000
-            val enc = VideoEncoder(c.w, c.h, bps, FPS, 1,
-                onFormat = { share.onFormat(it) }, onSample = { share.onVideo(it) }, cbr = false)
-            val out = VOut(enc, c.w, c.h, "H.264 ${canvasH}p")
+            val out = try {
+                val enc = VideoEncoder(c.w, c.h, bps, FPS, 1,
+                    onFormat = { share.onFormat(it) }, onSample = { share.onVideo(it) }, cbr = false)
+                VOut(enc, c.w, c.h, "H.264 ${canvasH}p")
+            } catch (e: Exception) {
+                val w = if (c.v) 720 else 1280
+                val h = if (c.v) 1280 else 720
+                val enc = VideoEncoder(w, h, 5_000_000, FPS, 1,
+                    onFormat = { share.onFormat(it) }, onSample = { share.onVideo(it) }, cbr = false)
+                VOut(enc, w, h, "H.264 720p")
+            }
             attach(out)
             c.lanOut = out
             c.lan = share
@@ -957,9 +965,25 @@ class Engine(private val ctx: Context) {
         if (c.rtmp != null) return
         ensureAudio()
         val kbps = Prefs.bitrateKbps(ctx)
-        val enc = VideoEncoder(c.w, c.h, kbps * 1000, FPS, 2,
-            onFormat = { c.videoFormat = it }, onSample = { it.ch = c.tag; dispatch(it) })
-        val out = VOut(enc, c.w, c.h, "H.264 ${canvasH}p")
+        val out = try {
+            val enc = VideoEncoder(c.w, c.h, kbps * 1000, FPS, 2,
+                onFormat = { c.videoFormat = it }, onSample = { it.ch = c.tag; dispatch(it) })
+            VOut(enc, c.w, c.h, "H.264 ${canvasH}p")
+        } catch (e: Exception) {
+            // Alguns aparelhos não codificam 1080p em pé: cai para 720p.
+            Log.e(TAG, "stream ${c.w}x${c.h}", e)
+            val w = if (c.v) 720 else 1280
+            val h = if (c.v) 1280 else 720
+            try {
+                val enc = VideoEncoder(w, h, kbps * 1000, FPS, 2,
+                    onFormat = { c.videoFormat = it }, onSample = { it.ch = c.tag; dispatch(it) })
+                VOut(enc, w, h, "H.264 720p")
+            } catch (e2: Exception) {
+                Log.e(TAG, "stream 720p", e2)
+                releaseAudioIfIdle()
+                return
+            }
+        }
         attach(out)
         c.streamOut = out
         val r = RtmpOutput(this, c, server, key, kbps)
