@@ -144,7 +144,8 @@ class StudioActivity : AppCompatActivity() {
         btnFormat = findViewById(R.id.btnFormat)
         btnFormat.setOnClickListener { formatDialog() }
         // A prévia fica acima da barra de botões (nada escondido atrás dela).
-        findViewById<View>(R.id.bar).addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updatePreviewPadding() }
+        findViewById<View>(R.id.bar).addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updatePreviewPadding(); fitBar() }
+        findViewById<View>(R.id.root).addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitBar() }
         bar = findViewById(R.id.bar)
         pill = findViewById(R.id.pill)
         sceneBar = findViewById(R.id.sceneBar)
@@ -573,6 +574,28 @@ class StudioActivity : AppCompatActivity() {
 
     // ---------- Tela limpa (para o Meet) ----------
 
+    /** As cenas rolam de lado e ocupam só o espaço que sobra: os botões sempre aparecem. */
+    private fun fitBar() {
+        if (!::bar.isInitialized) return
+        val scroll = findViewById<com.luizpaulo.estudiolive.util.MaxHScrollView>(R.id.sceneScroll) ?: return
+        val parentW = (bar.parent as? View)?.width ?: 0
+        if (parentW <= 0) return
+        val g = bar as android.view.ViewGroup
+        val lp = bar.layoutParams as android.view.ViewGroup.MarginLayoutParams
+        var others = bar.paddingStart + bar.paddingEnd
+        for (i in 0 until g.childCount) {
+            val c = g.getChildAt(i)
+            if (c === scroll || c.visibility == View.GONE) continue
+            val m = c.layoutParams as? android.view.ViewGroup.MarginLayoutParams
+            others += c.measuredWidth + (m?.leftMargin ?: 0) + (m?.rightMargin ?: 0)
+        }
+        val max = (parentW - lp.leftMargin - lp.rightMargin - others - dp(4)).coerceAtLeast(dp(90))
+        if (scroll.maxWidthPx != max) {
+            scroll.maxWidthPx = max
+            scroll.post { scroll.requestLayout() }
+        }
+    }
+
     private fun updatePreviewPadding() {
         if (!::previewBox.isInitialized || !::bar.isInitialized) return
         val pad = if (bar.visibility == View.VISIBLE && bar.height > 0) bar.height + dp(20) else 0
@@ -842,6 +865,21 @@ class StudioActivity : AppCompatActivity() {
         return row
     }
 
+    /** Gira 90° e troca largura/altura da caixa (em pixels), para a imagem girar sem achatar. */
+    private fun rotate90(l: Layer) {
+        val k = if (Studio.editV) 9f / 16f else 16f / 9f // largura/altura da tela em edição
+        Studio.updateLayer(l.id) {
+            var nw = it.h / k
+            var nh = it.w * k
+            val s = minOf(1f, 1f / nw, 1f / nh)
+            nw *= s; nh *= s
+            val cx = it.x + it.w / 2f
+            val cy = it.y + it.h / 2f
+            it.copy(rotation = (it.rotation + 90) % 360,
+                x = (cx - nw / 2f).coerceIn(0f, 1f - nw), y = (cy - nh / 2f).coerceIn(0f, 1f - nh), w = nw, h = nh)
+        }
+    }
+
     private fun moreMenu(l: Layer, anchor: View) {
         val items = ArrayList<Pair<String, () -> Any?>>()
         items += "Próximo canto" to { nextCorner(l) }
@@ -852,7 +890,7 @@ class StudioActivity : AppCompatActivity() {
         items += "Para trás" to { Studio.moveLayerTo(l.id, top = false) }
         items += "Subir uma camada" to { Studio.moveLayer(l.id, 1) }
         items += "Descer uma camada" to { Studio.moveLayer(l.id, -1) }
-        items += "Girar 90°" to { Studio.updateLayer(l.id) { it.copy(rotation = (it.rotation + 90) % 360) } }
+        items += "Girar 90°" to { rotate90(l) }
         items += (if (l.mirror) "Desespelhar" else "Espelhar") to { Studio.updateLayer(l.id) { it.copy(mirror = !it.mirror) } }
         items += "Cantos arredondados" to {
             val steps = listOf(0f, 0.08f, 0.18f, 0.5f)
