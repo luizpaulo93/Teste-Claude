@@ -230,8 +230,12 @@ object Studio {
 
     /** Mesma cena (pela posição) nos dois formatos. */
     fun selectSceneBoth(i: Int) {
-        if (i in storeH.scenes.indices) storeH.current = i
-        if (i in storeV.scenes.indices) storeV.current = i
+        if (i !in store.scenes.indices) return
+        // Se o outro formato ainda não tem essa cena, cria (vazia, com o mesmo nome)
+        val other = if (editV) storeH else storeV
+        while (other.scenes.size <= i) other.scenes += Scene(name = store.scenes[other.scenes.size].name)
+        storeH.current = i
+        storeV.current = i
         selectedId = null
         commit()
     }

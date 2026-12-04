@@ -361,7 +361,7 @@ class StudioActivity : AppCompatActivity() {
             val sel = i == Studio.currentIndex
             b.backgroundTintList = ColorStateList.valueOf(if (sel) Color.WHITE else Color.parseColor("#2A2D35"))
             b.setTextColor(if (sel) Color.BLACK else Color.parseColor("#EDEDED"))
-            b.setOnClickListener { Studio.selectScene(i) }
+            b.setOnClickListener { Studio.selectSceneBoth(i) } // troca a cena nos dois formatos
             b.setOnLongClickListener { sceneMenu(i); true }
             sceneBar.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { marginEnd = dp(6) })
         }
@@ -1164,7 +1164,7 @@ class StudioActivity : AppCompatActivity() {
             lastIdx = Studio.currentIndex
             sceneRow.removeAllViews()
             Studio.scenes.forEachIndexed { i, sc ->
-                sceneRow.addView(miniBtn(sc.name, i == Studio.currentIndex) { Studio.selectScene(i); fillScenes() },
+                sceneRow.addView(miniBtn(sc.name, i == Studio.currentIndex) { Studio.selectSceneBoth(i); fillScenes() },
                     LinearLayout.LayoutParams(-2, dp(38)).apply { marginEnd = dp(6) })
             }
         }
