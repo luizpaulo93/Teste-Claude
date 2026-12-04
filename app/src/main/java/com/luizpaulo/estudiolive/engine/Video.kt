@@ -20,6 +20,11 @@ import java.nio.ByteOrder
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** Som dos vídeos: cada vídeo tocando entra na mixagem (gravação e live). */
+/** Situação de cada vídeo (para mostrar na lista de fontes): chave = arquivo. */
+object VideoStatus {
+    val text = java.util.concurrent.ConcurrentHashMap<String, String>()
+}
+
 object MediaAudio {
     class Track : AudioInput() {
         @Volatile var gain = 1f
@@ -102,9 +107,13 @@ class VideoSource(private val ctx: Context, private val uri: String) : OesSource
                 p.addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(state: Int) {
                         if (state == Player.STATE_ENDED) onEnded?.invoke()
+                        report(p)
                     }
 
+                    override fun onIsPlayingChanged(isPlaying: Boolean) { report(p) }
+
                     override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                        VideoStatus.text[uri] = "erro: " + error.errorCodeName.removePrefix("ERROR_CODE_").lowercase()
                         // Erro (geralmente no áudio): tenta de novo; na segunda vez, toca sem o som do vídeo
                         errors++
                         if (errors >= 2) {
@@ -124,6 +133,7 @@ class VideoSource(private val ctx: Context, private val uri: String) : OesSource
                 p.prepare()
                 player = p
                 // Se a cena já pediu para tocar antes do player existir, aplica agora
+                setMuted(p, wantMute)
                 pending?.let { (on, loop, restart) -> apply(p, on, loop, restart) }
                 pending = null
             } catch (_: Exception) {
@@ -132,7 +142,28 @@ class VideoSource(private val ctx: Context, private val uri: String) : OesSource
     }
 
     private var errors = 0
+    @Volatile private var muted = false
+
+    private fun report(p: ExoPlayer) {
+        VideoStatus.text[uri] = when {
+            p.isPlaying -> "tocando"
+            p.playbackState == Player.STATE_BUFFERING -> "carregando"
+            p.playbackState == Player.STATE_ENDED -> "terminou"
+            p.playbackState == Player.STATE_IDLE -> "parado"
+            p.playWhenReady -> "aguardando (" + p.playbackSuppressionReason + ")"
+            else -> "pausado"
+        }
+    }
+
+    /** Sem volume: desliga a faixa de áudio — o vídeo anda pelo relógio do sistema, sem depender do som. */
+    private fun setMuted(p: ExoPlayer, m: Boolean) {
+        if (m == muted) return
+        muted = m
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, m).build()
+    }
     private var pending: Triple<Boolean, Boolean, Boolean>? = null
+    private var wantMute = false
 
     private fun apply(p: ExoPlayer, on: Boolean, loop: Boolean, restart: Boolean) {
         p.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
@@ -154,6 +185,7 @@ class VideoSource(private val ctx: Context, private val uri: String) : OesSource
             if (p.playbackState == Player.STATE_IDLE) p.prepare()
             if (p.playbackState == Player.STATE_ENDED && p.repeatMode == Player.REPEAT_MODE_ONE) p.seekTo(0)
             if (!p.playWhenReady) p.play()
+            report(p)
         }
     }
 
@@ -162,7 +194,9 @@ class VideoSource(private val ctx: Context, private val uri: String) : OesSource
         track.gain = volume
         h.post {
             val p = player
+            wantMute = volume <= 0.01f
             if (p == null) { pending = Triple(on, loop, restart); return@post }
+            setMuted(p, wantMute)
             apply(p, on, loop, restart)
         }
     }

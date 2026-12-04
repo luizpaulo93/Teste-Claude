@@ -855,7 +855,8 @@ class StudioActivity : AppCompatActivity() {
 
     /** Muda quando algum elemento aparece/some ou um cronômetro pausa/continua. */
     private fun sourcesSig(): String = Studio.current().layers.joinToString(",") {
-        "${it.id}:${if (it.temp && Studio.isShowing(it)) 1 else 0}${if (it.type == SourceType.TIMER && Timers.isRunning(it.linkKey)) 1 else 0}"
+        "${it.id}:${if (it.temp && Studio.isShowing(it)) 1 else 0}${if (it.type == SourceType.TIMER && Timers.isRunning(it.linkKey)) 1 else 0}" +
+            (if (it.type == SourceType.VIDEO) com.luizpaulo.estudiolive.engine.VideoStatus.text[it.param] ?: "" else "")
     }
 
     /** Botão pequeno em forma de pílula (amarelo = ligado). */
@@ -877,6 +878,7 @@ class StudioActivity : AppCompatActivity() {
     private fun label(l: Layer): String = (if (l.temp) "⏱ " else "") + when (l.type) {
         SourceType.TIMER -> l.name + "  " + Timers.text(l)
         SourceType.REMOTE_CAMERA -> l.name + if (RemoteStatus.connected[l.param] == true) "" else "  (aguardando)"
+        SourceType.VIDEO -> l.name + (com.luizpaulo.estudiolive.engine.VideoStatus.text[l.param]?.let { "  ($it)" } ?: "  (abrindo)")
         else -> l.name
     }
 
