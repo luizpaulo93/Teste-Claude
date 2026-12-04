@@ -2047,10 +2047,10 @@ class StudioActivity : AppCompatActivity() {
     private fun elementMenu(l: Layer) {
         val other = if (Studio.editV) "horizontal" else "vertical"
         MaterialAlertDialogBuilder(this).setTitle(label(l))
-            .setItems(arrayOf("⚙  Configurações", "⇄  Reaproveitar no formato $other")) { _, i ->
+            .setItems(arrayOf("${if (Studio.editV) "▭" else "▯"}  Mandar para o $other", "⚙  Configurações (camadas)")) { _, i ->
                 when (i) {
-                    0 -> { Studio.select(l.id); if (panel != PANEL_SOURCES) showSources() else fillSources() }
-                    1 -> { Studio.reuseInOther(l.id); toast("Copiado para o formato $other") }
+                    0 -> { Studio.reuseInOther(l.id); toast("Enviado para o formato $other") }
+                    1 -> { Studio.select(l.id); if (panel != PANEL_SOURCES) showSources() else fillSources() }
                 }
             }
             .show()
