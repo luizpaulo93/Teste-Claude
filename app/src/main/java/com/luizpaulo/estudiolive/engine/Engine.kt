@@ -54,6 +54,13 @@ class Engine(private val ctx: Context) {
     private var encodeTick = false
     @Volatile var canvasW = 1280; private set
     @Volatile var canvasH = 720; private set
+    // Declarados antes do init (setResolution usa isEncoding, que olha as saídas).
+    val chH = Chain(false)
+    val chV = Chain(true)
+    /** Formatos ligados no estúdio: "h", "v" ou "hv". */
+    @Volatile var formats = "h"
+    /** Formato que está sendo editado na prévia (com alças). */
+    @Volatile var editV = false
 
     private class Preview(var surface: Surface?, var egl: EGLSurface, var w: Int, var h: Int)
     private val previews = HashMap<String, Preview>()
@@ -87,7 +94,6 @@ class Engine(private val ctx: Context) {
             pbuffer = egl.pbuffer()
             egl.makeCurrent(pbuffer)
             renderer = Renderer()
-            gl.post(frame)
         }
         audio.start()
         audio.denoise = Prefs.denoise(ctx)
@@ -775,15 +781,8 @@ class Engine(private val ctx: Context) {
         }
     }
 
-    val chH = Chain(false)
-    val chV = Chain(true)
     fun chain(v: Boolean) = if (v) chV else chH
     private val chains get() = arrayOf(chH, chV)
-
-    /** Formatos ligados no estúdio: "h", "v" ou "hv". */
-    @Volatile var formats = "h"
-    /** Formato que está sendo editado na prévia (com alças). */
-    @Volatile var editV = false
 
     // Atalhos "algum dos formatos" (para botões e status)
     val rtmp: RtmpOutput? get() = chH.rtmp ?: chV.rtmp
@@ -1082,6 +1081,11 @@ class Engine(private val ctx: Context) {
         glThread.quitSafely()
         try { projection?.stop() } catch (_: Exception) {}
         projection = null
+    }
+
+    // Só começa a desenhar depois que todos os campos acima existem.
+    init {
+        gl.post(frame)
     }
 
     companion object {
