@@ -327,6 +327,235 @@ class StudioActivity : AppCompatActivity() {
         }
     }
 
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    // ---------- Cenas ----------
+
+    private fun refresh() {
+        sceneBar.removeAllViews()
+        Studio.scenes.forEachIndexed { i, sc ->
+            val b = MaterialButton(this)
+            b.text = sc.name
+            b.isAllCaps = false
+            b.textSize = 13f
+            b.insetTop = 0; b.insetBottom = 0
+            b.minHeight = dp(36); b.minimumHeight = dp(36)
+            b.cornerRadius = dp(18)
+            b.setPadding(dp(14), 0, dp(14), 0)
+            val sel = i == Studio.currentIndex
+            b.backgroundTintList = ColorStateList.valueOf(if (sel) Color.WHITE else Color.parseColor("#2A2D35"))
+            b.setTextColor(if (sel) Color.BLACK else Color.parseColor("#EDEDED"))
+            b.setOnClickListener { Studio.selectScene(i) }
+            b.setOnLongClickListener { sceneMenu(i); true }
+            sceneBar.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { marginEnd = dp(6) })
+        }
+        val add = MaterialButton(this, null, com.google.android.material.R.attr.materialIconButtonStyle)
+        add.setIconResource(R.drawable.ic_add)
+        add.iconTint = ColorStateList.valueOf(Color.parseColor("#EDEDED"))
+        add.contentDescription = "Nova cena"
+        add.setOnClickListener { Studio.addScene() }
+        sceneBar.addView(add)
+        if (panel == PANEL_SOURCES) fillSources()
+    }
+
+    private fun sceneMenu(i: Int) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(Studio.scenes[i].name)
+            .setItems(arrayOf("Renomear", "Duplicar", "Excluir")) { _, w ->
+                when (w) {
+                    0 -> prompt("Nome da cena", Studio.scenes[i].name) { Studio.renameScene(i, it) }
+                    1 -> Studio.duplicateScene(i)
+                    2 -> if (!Studio.deleteScene(i)) toast("É preciso ter pelo menos uma cena.")
+                }
+            }.show()
+    }
+
+    private fun prompt(title: String, value: String, ok: (String) -> Unit) {
+        val e = EditText(this).apply { setText(value); setSelection(value.length) }
+        val box = LinearLayout(this).apply { setPadding(dp(22), dp(8), dp(22), 0); addView(e, LinearLayout.LayoutParams(-1, -2)) }
+        MaterialAlertDialogBuilder(this).setTitle(title).setView(box)
+            .setPositiveButton("OK") { _, _ -> val t = e.text.toString().trim(); if (t.isNotEmpty()) ok(t) }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
+    // ---------- Toque na prévia: selecionar, mover, redimensionar ----------
+
+    private var dragId: String? = null
+    private var lastX = 0f
+    private var lastY = 0f
+    private var downX = 0f
+    private var downY = 0f
+    private var handle = -1
+    private var startLayer: Layer? = null
+    private var scaling = false
+    private var moved = false
+    private var cropMode = false
+        set(v) { field = v; engine?.cropMode = v }
+
+    private fun setupTouch() {
+        val scale = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+                scaling = true
+                return Studio.selected() != null
+            }
+
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                val sel = Studio.selected() ?: return false
+                val f = d.scaleFactor
+                Studio.updateLayer(sel.id, save = false, notify = false) {
+                    val nw = (it.w * f).coerceIn(0.05f, 3f)
+                    val nh = (it.h * f).coerceIn(0.05f, 3f)
+                    val cx = it.x + it.w / 2
+                    val cy = it.y + it.h / 2
+                    capCam(it.copy(x = cx - nw / 2, y = cy - nh / 2, w = nw, h = nh))
+                }
+                moved = true
+                return true
+            }
+        })
+        val gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (clean) { setClean(false); return true }
+                Studio.selected()?.let { toggleFull(it) }
+                return true
+            }
+        })
+        preview.setOnTouchListener { v, e ->
+            if (inPip) return@setOnTouchListener false
+            gestures.onTouchEvent(e)
+            if (clean) return@setOnTouchListener true
+            scale.onTouchEvent(e)
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) pickRegion(v, e.x, e.y)
+            val rg = touchRegion
+            val nx = if (rg != null && rg.w > 0) (e.x - rg.x) / rg.w else e.x / v.width
+            val ny = if (rg != null && rg.h > 0) (e.y - rg.y) / rg.h else e.y / v.height
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    engine?.interacting = true
+                    scaling = false; moved = false
+                    downX = nx; downY = ny; lastX = nx; lastY = ny
+                    val sel = Studio.selected()
+                    handle = if (sel != null && sel.visible) hitHandle(sel, nx, ny, rg?.w ?: v.width, rg?.h ?: v.height) else -1
+                    if (handle >= 0) {
+                        startLayer = sel
+                        dragId = sel!!.id
+                    } else {
+                        val hit = Studio.hitTest(nx, ny)
+                        if (hit?.id != Studio.selectedId) cropMode = false
+                        Studio.select(hit?.id)
+                        dragId = hit?.id
+                        startLayer = hit
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> if (!scaling && e.pointerCount == 1) {
+                    val id = dragId
+                    val s0 = startLayer
+                    if (id != null && s0 != null) {
+                        val dx = nx - downX
+                        val dy = ny - downY
+                        Studio.updateLayer(id, save = false, notify = false) {
+                            when {
+                                handle >= 0 && cropMode -> cropDrag(s0, handle, dx, dy)
+                                handle >= 0 -> resizeDrag(s0, handle, dx, dy)
+                                else -> snap(it.copy(x = s0.x + dx, y = s0.y + dy), nx - lastX, ny - lastY)
+                            }
+                        }
+                        moved = true
+                    }
+                    lastX = nx; lastY = ny
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    engine?.interacting = false
+                    if (moved) Studio.save()
+                    dragId = null
+                    engine?.guideX = -1f
+                    engine?.guideY = -1f
+                }
+            }
+            true
+        }
+    }
+
+    /** Qual alça (0..7) está sob o dedo, ou -1. */
+    private fun hitHandle(l: Layer, nx: Float, ny: Float, vw: Int, vh: Int): Int {
+        val tx = dp(26).toFloat() / vw
+        val ty = dp(26).toFloat() / vh
+        val pts = Engine.handlePoints(l)
+        var best = -1
+        var bestD = Float.MAX_VALUE
+        for (i in pts.indices) {
+            val ddx = (pts[i].first - nx) / tx
+            val ddy = (pts[i].second - ny) / ty
+            val d = ddx * ddx + ddy * ddy
+            if (d <= 1f && d < bestD) { best = i; bestD = d }
+        }
+        return best
+    }
+
+    /** Redimensiona pelas alças. Cantos mantêm a proporção; bordas esticam um lado. */
+    private fun resizeDrag(s: Layer, h: Int, dx: Float, dy: Float): Layer {
+        val min = 0.04f
+        val ratio = s.h / s.w
+        var x0 = s.x; var y0 = s.y; var x1 = s.x + s.w; var y1 = s.y + s.h
+        when (h) {
+            0 -> { val w = (s.w - dx).coerceAtLeast(min); x0 = x1 - w; y0 = y1 - w * ratio }
+            2 -> { val w = (s.w + dx).coerceAtLeast(min); x1 = x0 + w; y0 = y1 - w * ratio }
+            4 -> { val w = (s.w + dx).coerceAtLeast(min); x1 = x0 + w; y1 = y0 + w * ratio }
+            6 -> { val w = (s.w - dx).coerceAtLeast(min); x0 = x1 - w; y1 = y0 + w * ratio }
+            1 -> y0 = minOf(s.y + dy, y1 - min)
+            5 -> y1 = maxOf(s.y + s.h + dy, y0 + min)
+            7 -> x0 = minOf(s.x + dx, x1 - min)
+            3 -> x1 = maxOf(s.x + s.w + dx, x0 + min)
+        }
+        return capCam(s.copy(x = x0, y = y0, w = x1 - x0, h = y1 - y0))
+    }
+
+    /** Câmeras nunca ficam maiores que a cena do estúdio e não saem dela. */
+    private fun capCam(l: Layer): Layer {
+        if (l.type != SourceType.REMOTE_CAMERA && l.type != SourceType.LOCAL_CAMERA) return l
+        if (l.w <= 0f || l.h <= 0f) return l
+        val k = minOf(1f, 1f / l.w, 1f / l.h)
+        val w = l.w * k
+        val h = l.h * k
+        return l.copy(w = w, h = h, x = l.x.coerceIn(0f, 1f - w), y = l.y.coerceIn(0f, 1f - h))
+    }
+
+    /** Corta a imagem pelas alças: a camada encolhe sem deformar o conteúdo. */
+    private fun cropDrag(s: Layer, h: Int, dx: Float, dy: Float): Layer {
+        val fx = 1f - s.cropL - s.cropR
+        val fy = 1f - s.cropT - s.cropB
+        var l = s
+        if (h == 0 || h == 6 || h == 7) {
+            val d = dx.coerceIn(-s.cropL * s.w / fx, s.w - 0.04f)
+            l = l.copy(x = s.x + d, w = l.w - d, cropL = (s.cropL + d / s.w * fx).coerceAtLeast(0f))
+        }
+        if (h == 2 || h == 3 || h == 4) {
+            val d = (-dx).coerceIn(-s.cropR * s.w / fx, s.w - 0.04f)
+            l = l.copy(w = l.w - d, cropR = (s.cropR + d / s.w * fx).coerceAtLeast(0f))
+        }
+        if (h == 0 || h == 1 || h == 2) {
+            val d = dy.coerceIn(-s.cropT * s.h / fy, s.h - 0.04f)
+            l = l.copy(y = s.y + d, h = l.h - d, cropT = (s.cropT + d / s.h * fy).coerceAtLeast(0f))
+        }
+        if (h == 4 || h == 5 || h == 6) {
+            val d = (-dy).coerceIn(-s.cropB * s.h / fy, s.h - 0.04f)
+            l = l.copy(h = l.h - d, cropB = (s.cropB + d / s.h * fy).coerceAtLeast(0f))
+        }
+        return l
+    }
+
+    private fun resetCrop(l: Layer) {
+        val fx = 1f - l.cropL - l.cropR
+        val fy = 1f - l.cropT - l.cropB
+        val fullW = l.w / fx
+        val fullH = l.h / fy
+        Studio.updateLayer(l.id) {
+            it.copy(x = l.x - l.cropL * fullW, y = l.y - l.cropT * fullH, w = fullW, h = fullH, cropL = 0f, cropT = 0f, cropR = 0f, cropB = 0f)
+        }
+    }
+
+    /** Ajusta a camada à proporção original da imagem (mantém a largura). */
     private fun fitAspectIn(l: Layer, vertical: Boolean, a: Float) {
         val ratio = if (vertical) 9f / 16f else 16f / 9f
         Studio.updateLayerFor(l.id, vertical) {
