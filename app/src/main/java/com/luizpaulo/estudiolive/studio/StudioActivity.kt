@@ -297,7 +297,9 @@ class StudioActivity : AppCompatActivity() {
             val a = e.contentAspect(l) ?: continue
             val prev = lastAspect.put(l.id, a)
             if (prev == null || (prev > 1f) == (a > 1f)) continue
-            fitAspect(l)
+            // Ajusta nos dois formatos (o vertical automático acompanha o horizontal sozinho)
+            fitAspectIn(l, false, a)
+            if (l.vw > 0f && l.vh > 0f) fitAspectIn(l, true, a)
         }
     }
 
@@ -530,6 +532,16 @@ class StudioActivity : AppCompatActivity() {
     }
 
     /** Ajusta a camada à proporção original da imagem (mantém a largura). */
+    private fun fitAspectIn(l: Layer, vertical: Boolean, a: Float) {
+        val ratio = if (vertical) 9f / 16f else 16f / 9f
+        Studio.updateLayerFor(l.id, vertical) {
+            var w = it.w
+            var h = w * ratio / a
+            if (h > 1f) { h = 1f; w = a / ratio }
+            it.copy(w = w, h = h)
+        }
+    }
+
     private fun fitAspect(l: Layer) {
         val a = engine?.contentAspect(l) ?: run { toast("Aguardando imagem da fonte…"); return }
         val ratio = if (Studio.editV) 9f / 16f else 16f / 9f // largura/altura da tela em edição

@@ -55,7 +55,7 @@ object StudioControl {
     fun cameraLayer(): Layer? {
         val layers = Studio.current().layers
         val isCam = { l: Layer -> l.type == SourceType.REMOTE_CAMERA || l.type == SourceType.LOCAL_CAMERA }
-        Studio.selected()?.let { if (isCam(it)) return it }
+        layers.firstOrNull { it.id == Studio.selectedId }?.let { if (isCam(it)) return it } // camada original (sem conversão de formato)
         return layers.lastOrNull { it.visible && isCam(it) } ?: layers.lastOrNull(isCam)
     }
 

@@ -159,6 +159,12 @@ object Studio {
         commit(save, sources, notify)
     }
 
+    /** Muda a camada num formato específico (sem depender do formato em edição). */
+    fun updateLayerFor(id: String, vertical: Boolean, save: Boolean = true, f: (Layer) -> Layer) {
+        setLayers(current().layers.map { if (it.id != id) it else if (vertical) it.withV(f(it.asV())) else f(it) })
+        commit(save)
+    }
+
     fun removeLayer(id: String) {
         setLayers(current().layers.filterNot { it.id == id })
         if (selectedId == id) selectedId = null
