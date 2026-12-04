@@ -3,6 +3,7 @@ package com.luizpaulo.estudiolive.studio
 import android.app.PendingIntent
 import android.graphics.BitmapFactory
 import android.widget.ImageView
+import android.widget.ImageButton
 import androidx.activity.result.IntentSenderRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.luizpaulo.estudiolive.engine.Captions
@@ -888,10 +889,10 @@ class StudioActivity : AppCompatActivity() {
      */
     private fun layerActions(l: Layer): View {
         val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(2), dp(8), dp(2), dp(2)) }
-        fun add(t: String, on: Boolean = false, f: (View) -> Unit) {
+        fun add(icon: Int, t: String, on: Boolean = false, f: (View) -> Unit) {
             lateinit var v: View
-            v = miniBtn(t, on) { f(v) }
-            row.addView(v, LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(6) })
+            v = iconAction(icon, t, on) { f(v) }
+            row.addView(v, LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) })
         }
 
         val edit: (() -> Unit)? = when (l.type) {
@@ -908,19 +909,24 @@ class StudioActivity : AppCompatActivity() {
             else -> null
         }
         val editName = when {
-            l.type == SourceType.SCREEN -> if (engine?.projection == null) "Espelhar" else "Trocar"
-            l.type == SourceType.REMOTE_CAMERA -> "IP"
+            l.type == SourceType.SCREEN -> if (engine?.projection == null) "Espelhar a tela" else "Trocar app/tela"
+            l.type == SourceType.REMOTE_CAMERA -> "Endereço (IP) da câmera"
             else -> "Editar"
         }
-        if (edit != null) add(editName, l.type == SourceType.SCREEN && engine?.projection == null) { edit() }
-        if (!l.type.isDynamicText) add("Cortar", cropMode) {
+        val editIcon = when (l.type) {
+            SourceType.SCREEN -> R.drawable.ic_cast
+            SourceType.REMOTE_CAMERA -> R.drawable.ic_a_ip
+            else -> R.drawable.ic_a_edit
+        }
+        if (edit != null) add(editIcon, editName, l.type == SourceType.SCREEN && engine?.projection == null) { edit() }
+        if (!l.type.isDynamicText) add(R.drawable.ic_a_crop, "Cortar", cropMode) {
             cropMode = !cropMode
             if (cropMode) toast("Arraste as alças amarelas para cortar")
             fillSources()
         }
-        add("Frente") { Studio.moveLayerTo(l.id, top = true) }
-        add("Mais") { moreMenu(l, it) }
-        add("Remover") { Studio.removeLayer(l.id) }
+        add(R.drawable.ic_a_front, "Trazer para a frente") { Studio.moveLayerTo(l.id, top = true) }
+        add(R.drawable.ic_a_more, "Mais opções") { moreMenu(l, it) }
+        add(R.drawable.ic_a_delete, "Remover") { Studio.removeLayer(l.id) }
         return row
     }
 
@@ -939,32 +945,127 @@ class StudioActivity : AppCompatActivity() {
         }
     }
 
-    private fun moreMenu(l: Layer, anchor: View) {
-        val items = ArrayList<Pair<String, () -> Any?>>()
-        items += "Próximo canto" to { nextCorner(l) }
-        items += "Tela toda" to { toggleFull(l) }
-        items += "Ajustar proporção" to { fitAspect(l) }
-        if (l.hasCrop) items += "Tirar corte" to { resetCrop(l) }
-        items += (if (l.fill) "Esticar para caber" else "Preencher (recortar)") to { Studio.updateLayer(l.id) { it.copy(fill = !it.fill) } }
-        items += "Para trás" to { Studio.moveLayerTo(l.id, top = false) }
-        items += "Subir uma camada" to { Studio.moveLayer(l.id, 1) }
-        items += "Descer uma camada" to { Studio.moveLayer(l.id, -1) }
-        items += "Girar 90°" to { rotate90(l) }
-        items += (if (l.mirror) "Desespelhar" else "Espelhar") to { Studio.updateLayer(l.id) { it.copy(mirror = !it.mirror) } }
-        items += "Cantos arredondados" to {
+    /** Botão redondo de ícone (amarelo = ligado). Segurar mostra o nome. */
+    private fun iconAction(icon: Int, desc: String, on: Boolean, f: () -> Unit) = ImageButton(this).apply {
+        setImageResource(icon)
+        imageTintList = ColorStateList.valueOf(if (on) Color.BLACK else Color.WHITE)
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(21).toFloat()
+            setColor(Color.parseColor(if (on) "#FFD54F" else "#2A2D35"))
+        }
+        scaleType = ImageView.ScaleType.CENTER
+        contentDescription = desc
+        androidx.appcompat.widget.TooltipCompat.setTooltipText(this, desc)
+        setOnClickListener { f() }
+    }
+
+    /** Uma ação do menu "Mais": ícone, nome e explicação (usada na ajuda). */
+    private class Act(val icon: Int, val name: String, val help: String, val on: Boolean = false, val run: () -> Unit)
+
+    private fun moreActions(l: Layer): List<Act> {
+        val a = ArrayList<Act>()
+        a += Act(R.drawable.ic_a_corner, "Próximo canto", "Leva o elemento para o próximo canto da cena (↘ ↙ ↖ ↗), encostado na borda.") { nextCorner(l) }
+        a += Act(R.drawable.ic_a_full, "Tela toda", "Ocupa a cena inteira. Toque de novo para voltar ao tamanho anterior.") { toggleFull(l) }
+        a += Act(R.drawable.ic_a_aspect, "Proporção", "Ajusta a caixa à proporção real da imagem (sem esticar).") { fitAspect(l) }
+        a += Act(R.drawable.ic_a_fill, if (l.fill) "Esticar" else "Preencher",
+            "Preencher: a imagem cobre a caixa toda, cortando as sobras. Esticar: mostra a imagem inteira dentro da caixa.", l.fill) {
+            Studio.updateLayer(l.id) { it.copy(fill = !it.fill) }
+        }
+        if (l.hasCrop) a += Act(R.drawable.ic_a_uncrop, "Tirar corte", "Desfaz o corte e mostra a imagem inteira de novo.") { resetCrop(l) }
+        a += Act(R.drawable.ic_a_rotate, "Girar 90°", "Gira o elemento um quarto de volta (a caixa vira de deitada para em pé, ou o contrário).") { rotate90(l) }
+        a += Act(R.drawable.ic_a_mirror, "Espelhar", "Inverte a imagem como num espelho (esquerda ↔ direita).", l.mirror) {
+            Studio.updateLayer(l.id) { it.copy(mirror = !it.mirror) }
+        }
+        a += Act(R.drawable.ic_a_round, "Cantos", "Arredonda os cantos (cada toque arredonda mais; no fim volta a reto).", l.corner > 0.01f) {
             val steps = listOf(0f, 0.08f, 0.18f, 0.5f)
             val i = steps.indexOfFirst { kotlin.math.abs(it - l.corner) < 0.01f }
             Studio.updateLayer(l.id) { it.copy(corner = steps[(i + 1) % steps.size]) }
         }
-        items += "Opacidade e desfoque" to { looksDialog(l) }
+        a += Act(R.drawable.ic_a_opacity, "Opacidade", "Deixa o elemento mais transparente, desfocado, ou ajusta o tamanho fino.") { looksDialog(l) }
         if (l.type == SourceType.VIDEO || l.type == SourceType.IMAGE || l.type == SourceType.SCREEN ||
             l.type == SourceType.LOCAL_CAMERA || l.type == SourceType.REMOTE_CAMERA)
-            items += (if (l.chroma) "Chroma key ✓" else "Chroma key") to { chromaDialog(l) }
-        items += "Aparição" to { appearDialog(l) }
-        val pm = android.widget.PopupMenu(this, anchor)
-        items.forEachIndexed { i, it -> pm.menu.add(0, i, i, it.first) }
-        pm.setOnMenuItemClickListener { mi -> items[mi.itemId].second(); true }
-        pm.show()
+            a += Act(R.drawable.ic_a_chroma, "Chroma key", "Remove uma cor (ex.: fundo verde) só deste elemento, deixando-o transparente.", l.chroma) { chromaDialog(l) }
+        a += Act(R.drawable.ic_a_appear, "Aparição", "Faz o elemento entrar e sair com animação, por atalho (temporário).", l.temp) { appearDialog(l) }
+        a += Act(R.drawable.ic_a_up, "Subir camada", "Passa o elemento uma camada para cima (fica na frente do de cima).") { Studio.moveLayer(l.id, 1) }
+        a += Act(R.drawable.ic_a_down, "Descer camada", "Passa o elemento uma camada para baixo.") { Studio.moveLayer(l.id, -1) }
+        a += Act(R.drawable.ic_a_back, "Para trás", "Manda o elemento para o fundo, atrás de todos.") { Studio.moveLayerTo(l.id, top = false) }
+        a += Act(R.drawable.ic_a_send, "Outro formato", "Copia o elemento para o formato ${if (Studio.editV) "horizontal" else "vertical"}, na posição equivalente.") {
+            Studio.reuseInOther(l.id); toast("Enviado para o outro formato")
+        }
+        return a
+    }
+
+    /** "Mais": grade de ícones com nome, e um botão de ajuda que explica cada um. */
+    private fun moreMenu(l: Layer, anchor: View) {
+        val acts = moreActions(l)
+        lateinit var d: androidx.appcompat.app.AlertDialog
+        val grid = android.widget.GridLayout(this).apply { columnCount = 4; setPadding(dp(12), dp(8), dp(12), dp(4)) }
+        for (a in acts) {
+            val tile = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(4), dp(10), dp(4), dp(8))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(Color.parseColor(if (a.on) "#3A3320" else "#24262D"))
+                }
+                setOnClickListener { d.dismiss(); a.run() }
+            }
+            tile.addView(ImageView(this).apply {
+                setImageResource(a.icon)
+                imageTintList = ColorStateList.valueOf(Color.parseColor(if (a.on) "#FFD54F" else "#FFFFFF"))
+            }, LinearLayout.LayoutParams(dp(26), dp(26)))
+            tile.addView(TextView(this).apply {
+                text = a.name; textSize = 11.5f; gravity = Gravity.CENTER; maxLines = 2
+                setTextColor(Color.parseColor("#D7D9DE")); setPadding(0, dp(6), 0, 0)
+            })
+            grid.addView(tile, android.widget.GridLayout.LayoutParams(
+                android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED),
+                android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f)
+            ).apply { width = 0; setMargins(dp(4), dp(4), dp(4), dp(4)) })
+        }
+        d = MaterialAlertDialogBuilder(this).setTitle(label(l))
+            .setView(android.widget.ScrollView(this).apply { addView(grid) })
+            .setNeutralButton("? O que cada ícone faz") { _, _ -> iconHelp(l) }
+            .setNegativeButton("Fechar", null)
+            .create()
+        d.show()
+    }
+
+    /** Explica cada ícone (os da linha principal e os do "Mais"). */
+    private fun iconHelp(l: Layer) {
+        val main = listOf(
+            Triple(R.drawable.ic_a_edit, "Editar", "Muda o conteúdo: texto, cronômetro, vídeo, cor…"),
+            Triple(R.drawable.ic_cast, "Espelhar / trocar", "Na tela do tablet: começa o espelhamento ou escolhe outro app/tela."),
+            Triple(R.drawable.ic_a_ip, "Endereço da câmera", "Na câmera do celular: conecta pelo IP."),
+            Triple(R.drawable.ic_a_crop, "Cortar", "Mostra alças amarelas para cortar as bordas da imagem."),
+            Triple(R.drawable.ic_a_front, "Trazer para a frente", "Coloca o elemento na frente de todos."),
+            Triple(R.drawable.ic_a_more, "Mais opções", "Abre as outras ferramentas."),
+            Triple(R.drawable.ic_a_delete, "Remover", "Apaga o elemento deste formato."),
+        )
+        val list = vbox()
+        fun row(icon: Int, name: String, help: String) {
+            val r = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(8), 0, dp(8)) }
+            r.addView(ImageView(this).apply {
+                setImageResource(icon); imageTintList = ColorStateList.valueOf(Color.WHITE)
+                background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(Color.parseColor("#2A2D35")) }
+                scaleType = ImageView.ScaleType.CENTER
+            }, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(12) })
+            r.addView(TextView(this).apply {
+                text = android.text.SpannableStringBuilder().apply {
+                    append(name, android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 0)
+                    append("\n"); append(help)
+                }
+                setTextColor(Color.parseColor("#D7D9DE")); textSize = 13.5f
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            list.addView(r)
+        }
+        for ((i, n, h) in main) row(i, n, h)
+        for (a in moreActions(l)) row(a.icon, a.name, a.help)
+        MaterialAlertDialogBuilder(this).setTitle("O que cada ícone faz")
+            .setView(android.widget.ScrollView(this).apply { addView(list) })
+            .setPositiveButton("Entendi", null)
+            .show()
     }
 
     /** Opacidade, desfoque e tamanho fino, ao vivo. */
@@ -1871,14 +1972,13 @@ class StudioActivity : AppCompatActivity() {
 
     private fun showSettings() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(8), dp(22), 0) }
-        val recResList = listOf(720, 1080, 1440)
-        val (recRes, recResIds) = group(listOf("720p", "1080p", "1440p"), recResList.indexOf(Prefs.recRes(this)).coerceAtLeast(1))
-        val (recQ, recQIds) = group(listOf("Leve", "Equilibrado", "Máxima"), Prefs.recQuality(this))
-        val fpsList = listOf(15, 20, 24, 30)
-        val (recF, recFIds) = group(fpsList.map { "$it" }, fpsList.indexOf(Prefs.recFps(this)).let { if (it < 0) 2 else it })
+        val (recQ, recQIds) = group(listOf("Econômica", "Equilibrada", "Máxima"), Prefs.recQuality(this))
         val recHint = TextView(this).apply {
             textSize = 12f; setTextColor(Color.parseColor("#9A9DA6")); setPadding(0, dp(4), 0, 0)
-            text = "10 minutos ≈ 60 MB (Leve) · 100 MB (Equilibrado) · 200 MB (Máxima)"
+            text = "Econômica: 720p · 30 qps · 5 Mb/s (10 min ≈ 380 MB)\n" +
+                "Equilibrada: 1080p · 30 qps · 7 Mb/s (10 min ≈ 530 MB)\n" +
+                "Máxima: 1440p (2560×1440) · 60 qps · 12 Mb/s (10 min ≈ 900 MB)\n" +
+                "Com a tela parada o arquivo costuma ficar menor."
         }
         val (res, resIds) = group(listOf("720p", "1080p"), if (Prefs.resolution(this) >= 1080) 1 else 0)
         val kbps = EditText(this).apply { hint = "Qualidade da live (kbps)"; inputType = InputType.TYPE_CLASS_NUMBER; setText(Prefs.bitrateKbps(this@StudioActivity).toString()) }
@@ -1913,17 +2013,9 @@ class StudioActivity : AppCompatActivity() {
         box.addView(label("Conta do YouTube"))
         box.addView(account)
         box.addView(accountBtn, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(6) })
-        box.addView(label("Gravação — resolução"))
-        box.addView(recRes)
-        box.addView(label("Gravação — tamanho do arquivo"))
+        box.addView(label("Qualidade da gravação"))
         box.addView(recQ)
         box.addView(recHint)
-        box.addView(label("Gravação — quadros por segundo"))
-        box.addView(recF)
-        box.addView(TextView(this).apply {
-            text = "Menos quadros = mais bytes para cada imagem: texto e escrita mais limpos no mesmo tamanho. 24 é o recomendado para aulas."
-            setTextColor(Color.parseColor("#8A8D96")); textSize = 12f
-        })
         box.addView(label("Transmissão"))
         box.addView(res)
         box.addView(kbps)
@@ -1935,9 +2027,7 @@ class StudioActivity : AppCompatActivity() {
             .setPositiveButton("Salvar") { _, _ ->
                 val r = if (resIds.indexOf(res.checkedButtonId) == 1) 1080 else 720
                 Prefs.setResolution(this, r)
-                Prefs.setRecRes(this, recResList[recResIds.indexOf(recRes.checkedButtonId).coerceAtLeast(0)])
                 Prefs.setRecQuality(this, recQIds.indexOf(recQ.checkedButtonId).coerceAtLeast(0))
-                Prefs.setRecFps(this, fpsList[recFIds.indexOf(recF.checkedButtonId).coerceAtLeast(0)])
                 Prefs.setBitrateKbps(this, kbps.text.toString().toIntOrNull()?.coerceIn(500, 20000) ?: 4500)
                 Prefs.setUseManualKey(this, manual.isChecked)
                 Prefs.setServer(this, server.text.toString().trim().ifEmpty { "rtmp://a.rtmp.youtube.com/live2" })

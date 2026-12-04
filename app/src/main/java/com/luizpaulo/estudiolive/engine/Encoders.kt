@@ -180,13 +180,15 @@ class VideoEncoder(
         const val HEVC = "video/hevc"
 
         /** Nome do codificador de hardware que suporta o formato e o tamanho, ou nulo. */
-        fun hardwareEncoder(mime: String, w: Int, h: Int): String? = try {
+        fun hardwareEncoder(mime: String, w: Int, h: Int, fps: Int = 30): String? = try {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
                 info.isEncoder &&
                     info.supportedTypes.any { it.equals(mime, true) } &&
                     (if (Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated
                      else !info.name.startsWith("OMX.google.") && !info.name.startsWith("c2.android.")) &&
-                    info.getCapabilitiesForType(mime).videoCapabilities.isSizeSupported(w, h)
+                    info.getCapabilitiesForType(mime).videoCapabilities.let { vc ->
+                        vc.isSizeSupported(w, h) && (fps <= 30 || vc.areSizeAndRateSupported(w, h, fps.toDouble()))
+                    }
             }?.name
         } catch (e: Exception) {
             null

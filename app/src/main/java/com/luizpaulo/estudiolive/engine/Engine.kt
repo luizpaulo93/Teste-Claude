@@ -606,10 +606,11 @@ class Engine(private val ctx: Context) {
         val fm = fm0
         val vLayers = vProg
         for (c in chains) {
-            if (!encodeTick) break
             val lanO = c.lanOut
             for (out in arrayOf(c.streamOut, c.recOut, lanO)) {
                 if (out == null || out.surface == EGL14.EGL_NO_SURFACE) continue
+                // Gravação a 60 quadros/s usa todos os quadros; o resto (30) usa um sim, um não
+                if (!(out === c.recOut && c.recFps > FPS) && !encodeTick) continue
                 if (out === c.recOut && c.recFps < FPS) {
                     // Gravação com menos quadros por segundo: cada quadro recebe mais bytes
                     if (now - c.lastRecNs < 1_000_000_000L / c.recFps - 6_000_000L) continue
@@ -895,7 +896,8 @@ class Engine(private val ctx: Context) {
         @Volatile internal var recFps = FPS
         internal var lastRecNs = 0L
         val recLabel get() = recOut?.label ?: ""
-        val recBytes get() = recBudget?.totalBytes ?: 0L
+        @Volatile internal var bytes = 0L
+        val recBytes get() = bytes
         val busy get() = streamOut != null || recOut != null || lanOut != null
         fun requestKeyFrame() { streamOut?.enc?.requestKeyFrame() }
         val lanUrl: String? get() {
@@ -953,6 +955,12 @@ class Engine(private val ctx: Context) {
     }
 
     private fun dispatch(s: Sample) {
+        if (s.video) {
+            if (s.rec) chain(s.ch == 1).bytes += s.data.size
+        } else {
+            if (chH.recorder != null) chH.bytes += s.data.size
+            if (chV.recorder != null) chV.bytes += s.data.size
+        }
         if (s.video) {
             if (s.rec) chain(s.ch == 1).recBudget?.onSample(s.data.size, s.ptsUs)
         } else {
@@ -1039,36 +1047,46 @@ class Engine(private val ctx: Context) {
     @Volatile var onRecState: ((Boolean, String) -> Unit)? = null
 
     /** Codificador da gravação: HEVC de hardware se houver, senão H.264 (perfil High). */
+    /**
+     * Qualidade da gravação (taxa de dados fixa, sem limite de tamanho):
+     * Econômica 720p · 30 qps · 5 Mb/s — Equilibrada 1080p · 30 qps · 7 Mb/s —
+     * Máxima 1440p (2560×1440) · 60 qps · 12 Mb/s.
+     */
+    private fun recPreset(): Triple<Int, Int, Int> = when (Prefs.recQuality(ctx)) {
+        0 -> Triple(720, 30, 5_000_000)
+        2 -> Triple(1440, 60, 12_000_000)
+        else -> Triple(1080, 30, 7_000_000)
+    }
+
+    /** Codificador da gravação: HEVC de hardware se houver, senão H.264 (perfil High). */
     private fun createRecEncoder(c: Chain): VOut {
-        c.recFps = Prefs.recFps(ctx).coerceIn(10, FPS)
+        val (wanted, fps, bps) = recPreset()
+        c.recFps = fps
         c.lastRecNs = 0L
-        val fps = c.recFps
-        val budget = recBudgetBytesPerSec()
-        val startBps = ((budget - 12_000.0) * 8).toInt().coerceAtLeast(300_000)
-        val wanted = Prefs.recRes(ctx)
+        c.recBudget = null
         for (h in listOf(wanted, 1080, 720).filter { it <= wanted }.distinct()) {
             val long = h * 16 / 9
             val ew = if (c.v) h else long
             val eh = if (c.v) long else h
-            val hevc = VideoEncoder.hardwareEncoder(VideoEncoder.HEVC, ew, eh)
+            // Se baixou de resolução, baixa a taxa na mesma proporção
+            val rate = (bps.toLong() * h / wanted).toInt()
+            val hevc = VideoEncoder.hardwareEncoder(VideoEncoder.HEVC, ew, eh, fps)
             if (hevc != null) {
                 try {
-                    val enc = VideoEncoder(ew, eh, startBps, fps, 10,
+                    val enc = VideoEncoder(ew, eh, rate, fps, 10,
                         onFormat = { c.recFormat = it }, onSample = { it.ch = c.tag; dispatch(it) },
                         mime = VideoEncoder.HEVC, cbr = false, codecName = hevc, rec = true)
-                    c.recBudget = RecBudget(enc, budget)
-                    return VOut(enc, ew, eh, "HEVC ${h}p")
+                    return VOut(enc, ew, eh, "HEVC ${h}p${if (fps > 30) "60" else ""}")
                 } catch (e: Exception) {
                     Log.e(TAG, "hevc", e)
                 }
             }
-            val avc = VideoEncoder.hardwareEncoder(VideoEncoder.MIME, ew, eh) ?: if (h <= 1080) null else continue
+            val avc = VideoEncoder.hardwareEncoder(VideoEncoder.MIME, ew, eh, fps) ?: if (h <= 1080) null else continue
             try {
-                val enc = VideoEncoder(ew, eh, startBps, fps, 10,
+                val enc = VideoEncoder(ew, eh, rate, fps, 10,
                     onFormat = { c.recFormat = it }, onSample = { it.ch = c.tag; dispatch(it) },
                     mime = VideoEncoder.MIME, cbr = false, codecName = avc, rec = true)
-                c.recBudget = RecBudget(enc, budget)
-                return VOut(enc, ew, eh, "H.264 ${h}p")
+                return VOut(enc, ew, eh, "H.264 ${h}p${if (fps > 30) "60" else ""}")
             } catch (e: Exception) {
                 Log.e(TAG, "avc", e)
             }
@@ -1177,6 +1195,7 @@ class Engine(private val ctx: Context) {
             val m = Mp4Output(ctx, this, c, suffix)
             m.open()
             ensureAudio()
+            c.bytes = 0L
             val out = createRecEncoder(c)
             attach(out)
             c.recOut = out
