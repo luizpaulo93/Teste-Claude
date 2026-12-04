@@ -104,14 +104,56 @@ class VideoSource(private val ctx: Context, private val uri: String) : OesSource
                         if (state == Player.STATE_ENDED) onEnded?.invoke()
                     }
 
+                    override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                        // Erro (geralmente no áudio): tenta de novo; na segunda vez, toca sem o som do vídeo
+                        errors++
+                        if (errors >= 2) {
+                            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
+                        }
+                        if (errors <= 4) {
+                            p.prepare()
+                            if (active) p.play()
+                        }
+                    }
+
                     override fun onVideoSizeChanged(vs: VideoSize) {
                         if (vs.width > 0 && vs.height > 0) { width = vs.width; height = vs.height }
                     }
                 })
                 p.prepare()
                 player = p
+                // Se a cena já pediu para tocar antes do player existir, aplica agora
+                pending?.let { (on, loop, restart) -> apply(p, on, loop, restart) }
+                pending = null
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private var errors = 0
+    private var pending: Triple<Boolean, Boolean, Boolean>? = null
+
+    private fun apply(p: ExoPlayer, on: Boolean, loop: Boolean, restart: Boolean) {
+        p.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        if (on && !active) {
+            if (restart || p.playbackState == Player.STATE_ENDED) p.seekTo(0)
+            p.playWhenReady = true
+            p.play()
+        } else if (!on && active) {
+            p.pause()
+        }
+        active = on
+    }
+
+    /** Garante que o vídeo da cena no ar esteja rodando (chamado de tempos em tempos pelo motor). */
+    fun ensurePlaying() {
+        h.post {
+            val p = player ?: return@post
+            if (!active) return@post
+            if (p.playbackState == Player.STATE_IDLE) p.prepare()
+            if (p.playbackState == Player.STATE_ENDED && p.repeatMode == Player.REPEAT_MODE_ONE) p.seekTo(0)
+            if (!p.playWhenReady) p.play()
         }
     }
 
@@ -119,15 +161,9 @@ class VideoSource(private val ctx: Context, private val uri: String) : OesSource
     fun setActive(on: Boolean, loop: Boolean, restart: Boolean, volume: Float) {
         track.gain = volume
         h.post {
-            val p = player ?: return@post
-            p.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-            if (on && !active) {
-                if (restart || p.playbackState == Player.STATE_ENDED) p.seekTo(0)
-                p.play()
-            } else if (!on && active) {
-                p.pause()
-            }
-            active = on
+            val p = player
+            if (p == null) { pending = Triple(on, loop, restart); return@post }
+            apply(p, on, loop, restart)
         }
     }
 

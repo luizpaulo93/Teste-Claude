@@ -434,6 +434,7 @@ class Engine(private val ctx: Context) {
 
     /** Antes de desenhar: atualiza textos dinâmicos e liga/desliga os vídeos conforme a cena. */
     private var lastProgramV: List<Layer>? = null
+    private var lastVideoCheck = 0L
 
     private fun prepare(layersH: List<Layer>, layersV: List<Layer>) {
         // Contagem rápida: fica na tela até chegar a zero (mesmo se pausar) e sai 1,5 s depois.
@@ -448,6 +449,12 @@ class Engine(private val ctx: Context) {
         for (l in layers) {
             if (!l.type.isDynamicText || !l.visible) continue
             (sources[l.sourceKey] as? DynamicTextSource)?.sync(l)
+        }
+        // De tempos em tempos confere se os vídeos no ar estão rodando
+        if (now - lastVideoCheck > 1_500_000_000L) {
+            lastVideoCheck = now
+            val keys = layers.filter { it.type == SourceType.VIDEO && it.visible }.map { it.sourceKey }.toSet()
+            for (k in keys) (sources[k] as? VideoSource)?.ensurePlaying()
         }
         if (changed) {
             lastProgram = layersH
