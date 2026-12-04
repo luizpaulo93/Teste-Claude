@@ -78,6 +78,8 @@ data class Layer(
     val vw: Float = -1f,
     val vh: Float = -1f,
     val vVisible: Boolean = true,
+    /** Cópia em outro formato: id do elemento original (cronômetro e aparições ficam sincronizados). */
+    val link: String = "",
 ) {
     val hasCrop get() = cropL > 0f || cropT > 0f || cropR > 0f || cropB > 0f
 
@@ -112,7 +114,7 @@ data class Layer(
         .put("chroma", chroma).put("keyColor", keyColor).put("keySim", keySim.toDouble())
         .put("keySmooth", keySmooth.toDouble()).put("keySpill", keySpill.toDouble())
         .put("vx", vx.toDouble()).put("vy", vy.toDouble()).put("vw", vw.toDouble()).put("vh", vh.toDouble())
-        .put("vVisible", vVisible)
+        .put("vVisible", vVisible).put("link", link)
 
     companion object {
         fun fromJson(o: JSONObject) = Layer(
@@ -164,6 +166,7 @@ data class Layer(
             vw = o.optDouble("vw", -1.0).toFloat(),
             vh = o.optDouble("vh", -1.0).toFloat(),
             vVisible = o.optBoolean("vVisible", true),
+            link = o.optString("link", ""),
         )
     }
 }
@@ -172,6 +175,50 @@ data class Layer(
 // Os elementos são os mesmos nos dois; só a posição/tamanho e o "aparece ou não" são de cada formato.
 
 val Layer.hasOwnV get() = vw > 0f && vh > 0f
+
+/** Chave compartilhada entre o elemento e suas cópias nos outros formatos. */
+val Layer.linkKey: String get() = link.ifEmpty { id }
+
+/**
+ * Cópia do elemento para o outro formato (novo id, ligada ao original), na posição
+ * equivalente e com a mesma proporção (sem esticar).
+ */
+fun Layer.adaptedTo(vertical: Boolean): Layer {
+    val r = if (vertical) autoV() else autoH()
+    return copy(id = newId(), link = linkKey, x = r[0], y = r[1], w = r[2], h = r[3],
+        vx = -1f, vy = -1f, vw = -1f, vh = -1f, vVisible = true)
+}
+
+/** Do vertical para o horizontal: mesmo tamanho em pixels, no mesmo canto. */
+private fun Layer.autoH(): FloatArray {
+    val full = w >= 0.97f && h >= 0.97f
+    val aspectPx = (w * 9f) / (h * 16f).coerceAtLeast(0.0001f)
+    if (full && (type == SourceType.COLOR || type == SourceType.IMAGE || type == SourceType.VIDEO)) {
+        if (type == SourceType.COLOR) return floatArrayOf(0f, 0f, 1f, 1f)
+        val nh = (16f / 9f) / aspectPx
+        return if (nh >= 1f) floatArrayOf(0f, (1f - nh) / 2f, 1f, nh)
+        else { val nw = aspectPx * 9f / 16f; floatArrayOf((1f - nw) / 2f, 0f, nw, 1f) }
+    }
+    if (full || (type == SourceType.SCREEN && w >= 0.97f)) {
+        return if (aspectPx >= 16f / 9f) { val nh = (16f / 9f) / aspectPx; floatArrayOf(0f, (1f - nh) / 2f, 1f, nh) }
+        else { val nw = aspectPx * 9f / 16f; floatArrayOf((1f - nw) / 2f, 0f, nw, 1f) }
+    }
+    var nw = w * 9f / 16f
+    var nh = h * 16f / 9f
+    if (nh > 0.96f) { val k = 0.96f / nh; nw *= k; nh *= k }
+    if (nw > 1f) { val k = 1f / nw; nw *= k; nh *= k }
+    val nx = when {
+        x + w >= 0.985f -> 1f - nw
+        x <= 0.015f -> 0f
+        else -> ((x + w / 2f) - nw / 2f).coerceIn(0f, 1f - nw)
+    }
+    val ny = when {
+        y + h >= 0.985f -> 1f - nh
+        y <= 0.015f -> 0f
+        else -> ((y + h / 2f) - nh / 2f).coerceIn(0f, 1f - nh)
+    }
+    return floatArrayOf(nx, ny, nw, nh)
+}
 
 /** A camada vista no formato vertical (x/y/w/h e visible do vertical). */
 fun Layer.asV(): Layer {

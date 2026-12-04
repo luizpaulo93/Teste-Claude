@@ -11,6 +11,7 @@ import android.opengl.GLES20
 import android.opengl.GLUtils
 import android.opengl.Matrix
 import com.luizpaulo.estudiolive.model.Layer
+import com.luizpaulo.estudiolive.model.linkKey
 import com.luizpaulo.estudiolive.model.SourceType
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -120,14 +121,14 @@ object Timers {
         return if (h > 0 || forceHours) "%d:%02d:%02d".format(h, m, sec) else "%02d:%02d".format(m, sec)
     }
 
-    fun remainingMs(l: Layer): Long = l.timerSecs * 1000L - elapsedMs(l.id)
+    fun remainingMs(l: Layer): Long = l.timerSecs * 1000L - elapsedMs(l.linkKey)
 
     fun text(l: Layer): String = when (l.timerMode) {
         "clock" -> SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-        "up" -> fmt(elapsedMs(l.id), false)
+        "up" -> fmt(elapsedMs(l.linkKey), false)
         else -> {
-            val left = l.timerSecs * 1000L - elapsedMs(l.id)
-            if (left <= 0 && isRunning(l.id)) pause(l.id)
+            val left = l.timerSecs * 1000L - elapsedMs(l.linkKey)
+            if (left <= 0 && isRunning(l.linkKey)) pause(l.linkKey)
             fmt(left + 999, l.timerSecs >= 3600) // arredonda para cima (00:01 até o último segundo)
         }
     }

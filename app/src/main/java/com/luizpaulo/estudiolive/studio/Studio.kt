@@ -3,11 +3,13 @@ package com.luizpaulo.estudiolive.studio
 import android.content.Context
 import com.luizpaulo.estudiolive.engine.Engine
 import com.luizpaulo.estudiolive.model.Layer
+import com.luizpaulo.estudiolive.model.linkKey
 import com.luizpaulo.estudiolive.model.Scene
 import com.luizpaulo.estudiolive.model.SceneStore
 import com.luizpaulo.estudiolive.model.SourceType
 import com.luizpaulo.estudiolive.model.newId
 import com.luizpaulo.estudiolive.model.asV
+import com.luizpaulo.estudiolive.model.adaptedTo
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** Estado das cenas (sempre usado na thread principal). */
@@ -41,21 +43,29 @@ object Studio {
     fun groups(): List<String> = current().layers.filter { it.temp && it.group.isNotBlank() }.map { it.group }.distinct()
 
     /** Dispara um elemento: entra, fica o tempo programado e sai. Cronômetro temporário conta e some no zero. */
+    /** O elemento e suas cópias ligadas nos dois formatos (aparecem juntos). */
+    private fun linked(l: Layer): List<Layer> {
+        if (!::storeH.isInitialized) return listOf(l)
+        val k = l.linkKey
+        val all = (storeH.scenes[storeH.current].layers + storeV.scenes[storeV.current].layers).filter { it.linkKey == k }
+        return if (all.isEmpty()) listOf(l) else all
+    }
+
     fun show(l: Layer) {
         val e = engine ?: return
         if (l.type == SourceType.TIMER && l.timerMode == "down") {
-            com.luizpaulo.estudiolive.engine.Timers.reset(l.id)
-            com.luizpaulo.estudiolive.engine.Timers.start(l.id)
-            e.showTemp(l.id, 0f) // fica até zerar (o motor tira da tela no fim)
+            com.luizpaulo.estudiolive.engine.Timers.reset(l.linkKey)
+            com.luizpaulo.estudiolive.engine.Timers.start(l.linkKey)
+            for (x in linked(l)) e.showTemp(x.id, 0f) // fica até zerar (o motor tira da tela no fim)
         } else {
-            e.showTemp(l.id, l.duration)
+            for (x in linked(l)) e.showTemp(x.id, l.duration)
         }
     }
 
     /** Esconde o elemento. Contagem rápida zera e volta ao tempo original. */
     fun hide(l: Layer) {
-        engine?.hideTemp(l.id)
-        if (l.type == SourceType.TIMER && l.timerMode == "down") com.luizpaulo.estudiolive.engine.Timers.reset(l.id)
+        for (x in linked(l)) engine?.hideTemp(x.id)
+        if (l.type == SourceType.TIMER && l.timerMode == "down") com.luizpaulo.estudiolive.engine.Timers.reset(l.linkKey)
     }
 
     fun isShowing(l: Layer) = engine?.isTempShowing(l.id) == true
@@ -85,10 +95,23 @@ object Studio {
         storeV = SceneStore(app, "scenes_v.json") {
             storeH.scenes.map { sc ->
                 sc.copy(id = newId(), layers = sc.layers.map { l ->
-                    l.asV().copy(id = newId(), vx = -1f, vy = -1f, vw = -1f, vh = -1f, vVisible = true)
+                    l.asV().copy(id = newId(), link = l.linkKey, vx = -1f, vy = -1f, vw = -1f, vh = -1f, vVisible = true)
                 })
             } to storeH.current
         }
+        // Liga as cópias antigas (sem ligação) ao elemento equivalente do horizontal
+        var changed = false
+        for (i in storeV.scenes.indices) {
+            val h = storeH.scenes.getOrNull(i) ?: continue
+            val used = HashSet<String>()
+            val list = storeV.scenes[i].layers.map { v ->
+                if (v.link.isNotEmpty()) return@map v
+                val m = h.layers.firstOrNull { it.id !in used && it.type == v.type && it.name == v.name && it.param == v.param && it.text == v.text }
+                if (m == null) v else { used += m.id; changed = true; v.copy(link = m.linkKey) }
+            }
+            storeV.scenes[i] = storeV.scenes[i].copy(layers = list)
+        }
+        if (changed) storeV.save()
     }
 
     val scenes: List<Scene> get() = store.scenes
@@ -132,8 +155,12 @@ object Studio {
     }
 
     fun addScene() {
-        store.scenes += Scene(name = "Cena ${store.scenes.size + 1}")
+        val name = "Cena ${store.scenes.size + 1}"
+        store.scenes += Scene(name = name)
         store.current = store.scenes.size - 1
+        // A nova cena também aparece no outro formato (depois cada uma é editada à parte)
+        val other = if (editV) storeH else storeV
+        other.scenes += Scene(name = name)
         selectedId = null
         commit()
     }
@@ -163,9 +190,28 @@ object Studio {
         store.scenes[store.current] = current().copy(layers = list)
     }
 
+    /**
+     * Adiciona o elemento no formato em edição e uma cópia equivalente no outro formato
+     * (mesma proporção, posição correspondente). Depois de adicionado, cada um é editado à parte.
+     */
     fun addLayer(l: Layer, atBottom: Boolean = false) {
         setLayers(if (atBottom) listOf(l) + current().layers else current().layers + l)
+        addToOther(l, atBottom)
         selectedId = l.id
+        commit(sources = true)
+    }
+
+    private fun addToOther(l: Layer, atBottom: Boolean) {
+        val other = if (editV) storeH else storeV
+        val c = l.adaptedTo(!editV)
+        val sc = other.scenes[other.current]
+        other.scenes[other.current] = sc.copy(layers = if (atBottom) listOf(c) + sc.layers else sc.layers + c)
+    }
+
+    /** "Reaproveitar": copia o elemento para a cena atual do outro formato. */
+    fun reuseInOther(id: String) {
+        val l = current().layers.firstOrNull { it.id == id } ?: return
+        addToOther(l, atBottom = l.w >= 0.97f && l.h >= 0.97f)
         commit(sources = true)
     }
 

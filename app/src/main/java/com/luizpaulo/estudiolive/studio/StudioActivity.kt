@@ -65,6 +65,7 @@ import com.luizpaulo.estudiolive.R
 import com.luizpaulo.estudiolive.engine.Engine
 import com.luizpaulo.estudiolive.engine.RemoteStatus
 import com.luizpaulo.estudiolive.model.Layer
+import com.luizpaulo.estudiolive.model.linkKey
 import com.luizpaulo.estudiolive.model.SourceType
 import com.luizpaulo.estudiolive.model.isDynamicText
 import com.luizpaulo.estudiolive.net.PhoneFinder
@@ -291,17 +292,30 @@ class StudioActivity : AppCompatActivity() {
     private val lastAspect = HashMap<String, Float>()
 
     /**
-     * Quando a imagem da fonte muda de orientação (celular ou tablet girou), ajusta a caixa
-     * automaticamente, nos dois formatos, para não esticar.
+     * Mesma proporção da imagem da fonte nos dois formatos (nunca esticada). Se a caixa estiver
+     * com outra proporção (a fonte girou, mudou de tamanho, foi copiada…), ela é corrigida
+     * mantendo a largura e o centro. Cortar continua valendo (o corte entra na proporção).
      */
     private fun autoAspect(e: Engine) {
+        if (e.interacting) return
         for (vert in booleanArrayOf(false, true)) for (l in Studio.layersOf(vert)) {
-            if (l.hasCrop) continue
-            if (l.type != SourceType.REMOTE_CAMERA && l.type != SourceType.SCREEN) continue
+            if (l.fill || l.type.isDynamicText) continue
+            if (l.type != SourceType.REMOTE_CAMERA && l.type != SourceType.LOCAL_CAMERA && l.type != SourceType.SCREEN &&
+                l.type != SourceType.IMAGE && l.type != SourceType.VIDEO) continue
+            if (l.w > 1.001f || l.h > 1.001f || l.w <= 0f || l.h <= 0f) continue // fundo que cobre a tela
             val a = e.contentAspect(l) ?: continue
-            val prev = lastAspect.put(l.id, a)
-            if (prev == null || (prev > 1f) == (a > 1f)) continue
-            if (l.type == SourceType.SCREEN) fitScreenIn(l, vert, a) else fitAspectIn(l, vert, a)
+            val ratio = if (vert) 9f / 16f else 16f / 9f
+            val af = a / ratio
+            if (kotlin.math.abs((l.w / l.h) / af - 1f) < 0.02f) continue
+            Studio.updateLayerFor(l.id, vert) {
+                var w = it.w
+                var h = w / af
+                if (h > 1f) { h = 1f; w = af }
+                if (w > 1f) { w = 1f; h = 1f / af }
+                val cx = it.x + it.w / 2f
+                val cy = it.y + it.h / 2f
+                it.copy(x = (cx - w / 2f).coerceIn(0f, 1f - w), y = (cy - h / 2f).coerceIn(0f, 1f - h), w = w, h = h)
+            }
         }
     }
 
@@ -415,6 +429,14 @@ class StudioActivity : AppCompatActivity() {
             }
         })
         val gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onLongPress(e: MotionEvent) {
+                if (clean || moved || scaling) return
+                val rg = touchRegion ?: return
+                val hit = Studio.hitTest((e.x - rg.x) / rg.w, (e.y - rg.y) / rg.h) ?: return
+                Studio.select(hit.id)
+                elementMenu(hit)
+            }
+
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 if (clean) { setClean(false); return true }
                 Studio.selected()?.let { toggleFull(it) }
@@ -792,6 +814,7 @@ class StudioActivity : AppCompatActivity() {
                 setPadding(dp(14), dp(2), dp(4), dp(2))
                 setBackgroundResource(if (sel) R.drawable.row_sel else R.drawable.row_bg)
                 setOnClickListener { cropMode = false; Studio.select(if (sel) null else l.id) }
+                setOnLongClickListener { Studio.select(l.id); elementMenu(l); true }
             }
             val name = TextView(this).apply {
                 text = label(l)
@@ -804,11 +827,11 @@ class StudioActivity : AppCompatActivity() {
             row.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
             // Atalhos rápidos na própria linha
             if (l.type == SourceType.TIMER && l.timerMode != "clock") {
-                val run = Timers.isRunning(l.id)
-                row.addView(miniBtn(if (run) "⏸" else "▶", run) { Timers.toggle(l.id); fillSources() }, LinearLayout.LayoutParams(dp(40), dp(34)).apply { marginEnd = dp(4) })
+                val run = Timers.isRunning(l.linkKey)
+                row.addView(miniBtn(if (run) "⏸" else "▶", run) { Timers.toggle(l.linkKey); fillSources() }, LinearLayout.LayoutParams(dp(40), dp(34)).apply { marginEnd = dp(4) })
                 row.addView(miniBtn("↺", false) {
-                    Timers.reset(l.id)
-                    if (l.temp && Studio.isShowing(l)) Timers.start(l.id)
+                    Timers.reset(l.linkKey)
+                    if (l.temp && Studio.isShowing(l)) Timers.start(l.linkKey)
                     fillSources()
                 }, LinearLayout.LayoutParams(dp(40), dp(34)).apply { marginEnd = dp(4) })
             }
@@ -833,7 +856,7 @@ class StudioActivity : AppCompatActivity() {
 
     /** Muda quando algum elemento aparece/some ou um cronômetro pausa/continua. */
     private fun sourcesSig(): String = Studio.current().layers.joinToString(",") {
-        "${it.id}:${if (it.temp && Studio.isShowing(it)) 1 else 0}${if (it.type == SourceType.TIMER && Timers.isRunning(it.id)) 1 else 0}"
+        "${it.id}:${if (it.temp && Studio.isShowing(it)) 1 else 0}${if (it.type == SourceType.TIMER && Timers.isRunning(it.linkKey)) 1 else 0}"
     }
 
     /** Botão pequeno em forma de pílula (amarelo = ligado). */
@@ -2019,6 +2042,19 @@ class StudioActivity : AppCompatActivity() {
     }
 
     // ---------- Transmitir e gravar ----------
+
+    /** Segurar o dedo num elemento: configurações ou reaproveitar no outro formato. */
+    private fun elementMenu(l: Layer) {
+        val other = if (Studio.editV) "horizontal" else "vertical"
+        MaterialAlertDialogBuilder(this).setTitle(label(l))
+            .setItems(arrayOf("⚙  Configurações", "⇄  Reaproveitar no formato $other")) { _, i ->
+                when (i) {
+                    0 -> { Studio.select(l.id); if (panel != PANEL_SOURCES) showSources() else fillSources() }
+                    1 -> { Studio.reuseInOther(l.id); toast("Copiado para o formato $other") }
+                }
+            }
+            .show()
+    }
 
     // ---------- Dois formatos ----------
 

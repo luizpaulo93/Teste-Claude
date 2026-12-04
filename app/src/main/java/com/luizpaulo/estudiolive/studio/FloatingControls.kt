@@ -31,6 +31,7 @@ import com.luizpaulo.estudiolive.R
 import com.luizpaulo.estudiolive.engine.Captions
 import com.luizpaulo.estudiolive.engine.Timers
 import com.luizpaulo.estudiolive.model.Layer
+import com.luizpaulo.estudiolive.model.linkKey
 import com.luizpaulo.estudiolive.model.SourceType
 import kotlin.math.abs
 
@@ -392,11 +393,11 @@ class FloatingControls(private val svc: StudioService) {
                 val lbl = TextView(svc).apply { textSize = 14f; setTextColor(Color.WHITE); maxLines = 1 }
                 timerLabels[t.id] = lbl
                 row.addView(lbl, LinearLayout.LayoutParams(0, -2, 1f))
-                val running = Timers.isRunning(t.id)
-                row.addView(chip(if (running) "⏸" else "▶", running) { Timers.toggle(t.id) }, LinearLayout.LayoutParams(dp(52), -2).apply { marginEnd = dp(6) })
+                val running = Timers.isRunning(t.linkKey)
+                row.addView(chip(if (running) "⏸" else "▶", running) { Timers.toggle(t.linkKey) }, LinearLayout.LayoutParams(dp(52), -2).apply { marginEnd = dp(6) })
                 row.addView(chip("↺", false) {
-                    Timers.reset(t.id)
-                    if (t.temp && Studio.isShowing(t)) Timers.start(t.id)
+                    Timers.reset(t.linkKey)
+                    if (t.temp && Studio.isShowing(t)) Timers.start(t.linkKey)
                 }, LinearLayout.LayoutParams(dp(52), -2))
                 body.addView(row)
             }
