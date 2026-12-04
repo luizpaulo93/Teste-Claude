@@ -409,6 +409,7 @@ class Engine(private val ctx: Context) {
             // Imagem bem maior que o espaço no vídeo (tela do tablet reduzida): suaviza a redução
             var aaX = 0f
             var aaY = 0f
+            var wide = false
             if (s.isOes && s.pack == 0 && s.width > 0 && s.height > 0) {
                 val outW = w * curVpW
                 val outH = h * curVpH
@@ -416,10 +417,11 @@ class Engine(private val ctx: Context) {
                     val srcW = s.width * (1f - l.cropL - l.cropR)
                     val srcH = s.height * (1f - l.cropT - l.cropB)
                     val ratio = maxOf(srcW, srcH) / maxOf(outW, outH)
-                    if (ratio > 1.15f) { aaX = 0.25f / outW; aaY = 0.25f / outH }
+                    if (ratio > 1.9f) { aaX = 0.36f / outW; aaY = 0.36f / outH; wide = true } // redução forte: 9 pontos
+                    else if (ratio > 1.05f) { aaX = 0.25f / outW; aaY = 0.25f / outH }
                 }
             }
-            renderer.draw(s.isOes, s.texId, x, y, w, h, tmpM, s.texMatrix, s.pack, o, o, o, o, rx, ry, keyFor(l), aaX, aaY)
+            renderer.draw(s.isOes, s.texId, x, y, w, h, tmpM, s.texMatrix, s.pack, o, o, o, o, rx, ry, keyFor(l), aaX, aaY, wide)
         }
     }
 
