@@ -34,6 +34,10 @@ class VideoEncoder(
     private val codec = if (codecName != null) MediaCodec.createByCodecName(codecName) else MediaCodec.createEncoderByType(mime)
     val inputSurface: Surface
     @Volatile private var released = false
+    /** Regiões de interesse ligadas (Android 15+, se o codificador aceitar). Declarado antes do init. */
+    @Volatile var roiOn = false
+        private set
+    private var lastRoi = ""
 
     private val callback = object : MediaCodec.Callback() {
         override fun onInputBufferAvailable(c: MediaCodec, index: Int) {}
@@ -63,6 +67,7 @@ class VideoEncoder(
     }
 
     private fun format(width: Int, height: Int, bitrate: Int, fps: Int, iFrameSeconds: Int, cbr: Boolean, profile: Boolean, bFrames: Boolean = profile): MediaFormat {
+        roiOn = false
         val f = MediaFormat.createVideoFormat(mime, width, height)
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
         f.setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
@@ -82,6 +87,17 @@ class VideoEncoder(
             }
             // Gravação: quadros B (previsão nos dois sentidos) — mesma qualidade com bem menos bytes
             if (bFrames && android.os.Build.VERSION.SDK_INT >= 29) f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 2)
+            // Gravação (Android 15+): regiões de interesse — mais qualidade no texto da tela,
+            // menos na câmera, com o mesmo tamanho de arquivo.
+            if (profile && Build.VERSION.SDK_INT >= 35) {
+                try {
+                    if (caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_Roi)) {
+                        f.setFeatureEnabled(MediaCodecInfo.CodecCapabilities.FEATURE_Roi, true)
+                        roiOn = true
+                    }
+                } catch (_: Exception) {
+                }
+            }
             if (profile && mime == MIME) {
                 val high = caps.profileLevels.filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh }.maxByOrNull { it.level }
                 if (high != null) {
@@ -124,6 +140,19 @@ class VideoEncoder(
         try {
             codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps) })
             bitrate = bps
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Regiões com ajuste de qualidade: (esquerda, topo, direita, baixo em pixels, ajuste de QP; negativo = mais qualidade). */
+    fun setRoi(rects: List<IntArray>) {
+        if (released || !roiOn || Build.VERSION.SDK_INT < 35) return
+        try {
+            val list = rects.map { MediaFormat.QpOffsetRect(android.graphics.Rect(it[0], it[1], it[2], it[3]), it[4]) }
+            val str = MediaFormat.QpOffsetRect.flattenToString(list)
+            if (str == lastRoi) return
+            lastRoi = str
+            codec.setParameters(Bundle().apply { putString(MediaCodec.PARAMETER_KEY_QP_OFFSET_RECTS, str) })
         } catch (_: Exception) {
         }
     }

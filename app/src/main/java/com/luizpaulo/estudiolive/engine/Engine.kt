@@ -617,6 +617,7 @@ class Engine(private val ctx: Context) {
                 val ls = if (out === lanO) base.filter { it.type != SourceType.CAPTIONS } else base
                 drawScene(ls, false, out.w.toFloat(), out.h.toFloat())
                 drawV = false
+                if (out === c.recOut) updateRoi(c, out, ls, now)
                 egl.setTime(out.surface, now)
                 egl.swap(out.surface)
             }
@@ -985,6 +986,43 @@ class Engine(private val ctx: Context) {
             val target = (videoBps * (1.0 + k)).toInt().coerceIn(250_000, (videoBps * 2.2).toInt())
             if (kotlin.math.abs(target - enc.bitrate) > enc.bitrate / 10) enc.setBitrate(target)
         }
+    }
+
+    private val roiState = HashMap<VideoEncoder, Pair<List<Layer>, Long>>()
+
+    /**
+     * Regiões de interesse da gravação: a tela do tablet e os textos recebem mais qualidade
+     * (traços e letras nítidos, sem ruído em volta) e a câmera um pouco menos — o tamanho
+     * do arquivo continua o mesmo, só muda onde os bytes são gastos.
+     */
+    private fun updateRoi(c: Chain, out: VOut, layers: List<Layer>, now: Long) {
+        val enc = out.enc
+        if (!enc.roiOn) return
+        if (roiState.size > 4) roiState.clear()
+        val st = roiState[enc]
+        if (st != null && st.first === layers && now - st.second < 2_000_000_000L) return
+        roiState[enc] = layers to now
+        val sharp = ArrayList<IntArray>()
+        val soft = ArrayList<IntArray>()
+        for (l in layers) {
+            if (!l.visible) continue
+            val q = when (l.type) {
+                SourceType.SCREEN, SourceType.IMAGE -> -6
+                SourceType.TEXT, SourceType.TIMER, SourceType.LOWER_THIRD, SourceType.CAPTIONS -> -4
+                SourceType.REMOTE_CAMERA, SourceType.LOCAL_CAMERA -> 4
+                else -> 0
+            }
+            if (q == 0) continue
+            val left = ((l.x * out.w).toInt().coerceIn(0, out.w) / 16) * 16
+            val top = ((l.y * out.h).toInt().coerceIn(0, out.h) / 16) * 16
+            val right = (((l.x + l.w) * out.w).toInt().coerceIn(0, out.w) + 15) / 16 * 16
+            val bottom = (((l.y + l.h) * out.h).toInt().coerceIn(0, out.h) + 15) / 16 * 16
+            if (right - left < 16 || bottom - top < 16) continue
+            val r = intArrayOf(left, top, right.coerceAtMost(out.w), bottom.coerceAtMost(out.h), q)
+            if (q < 0) sharp += r else soft += r
+        }
+        // A câmera costuma ficar por cima da tela: vai por último para valer na área dela
+        enc.setRoi(sharp + soft)
     }
 
     /** Avisado ao começar (true) e terminar (false) a gravação, com o nome do arquivo. */
