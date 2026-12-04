@@ -586,12 +586,12 @@ class Engine(private val ctx: Context) {
                     GLES20.glClearColor(0f, 0f, 0f, 1f)
                     GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
                     // Tela do app: os formatos ligados lado a lado. Janelinha: o formato em edição.
-                    val f = if (key == MAIN) fm else if (fm == "hv") (if (editV) "v" else "h") else fm
-                    for (r in previewRegions(p.w, p.h, f)) {
+                    for (r in previewRegions(p.w, p.h, fm)) {
                         GLES20.glViewport(r.x, p.h - r.y - r.h, r.w, r.h)
                         drawV = r.vertical
-                        val sel = key == MAIN && showSelection && r.vertical == (if (fm == "hv") editV else fm == "v")
-                        drawScene(if (r.vertical) vLayers else layers, sel, r.w.toFloat(), r.h.toFloat())
+                        val edit = key == MAIN && showSelection
+                        val sel = edit && r.vertical == (if (fm == "hv") editV else fm == "v")
+                        drawScene(if (r.vertical) vLayers else layers, sel, r.w.toFloat(), r.h.toFloat(), editing = edit)
                         drawV = false
                     }
                 }
@@ -626,7 +626,11 @@ class Engine(private val ctx: Context) {
         GLES20.glDisable(GLES20.GL_BLEND)
     }
 
-    private fun drawScene(layers: List<Layer>, selection: Boolean, vpW: Float, vpH: Float, fade: Boolean = true) {
+    /**
+     * [editing] = prévia do app (mostra fontes ainda sem imagem, elementos escondidos em fantasma
+     * e o contorno de cada elemento); [selection] = este é o formato em edição (alças).
+     */
+    private fun drawScene(layers: List<Layer>, selection: Boolean, vpW: Float, vpH: Float, fade: Boolean = true, editing: Boolean = selection) {
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
         val now = System.nanoTime()
@@ -635,12 +639,32 @@ class Engine(private val ctx: Context) {
             val s = sources[l.sourceKey]
             if (s == null || !s.ready) {
                 // Só na prévia: mostra onde a fonte vai aparecer enquanto não há imagem.
-                if (selection) drawPlaceholder(l, vpW, vpH)
+                if (editing) drawPlaceholder(l, vpW, vpH)
                 continue
             }
-            drawLayer(l, s, now, selection)
+            drawLayer(l, s, now, editing)
         }
         if (fade) drawFade(now)
+        if (editing) {
+            // Contorno discreto de cada elemento (onde está cada coisa, nos dois formatos)
+            val ox = 1f / vpW
+            val oy = 1f / vpH
+            for (l in layers) {
+                if (!l.visible || l.id == selectedId) continue
+                if (l.x <= 0.001f && l.y <= 0.001f && l.x + l.w >= 0.999f && l.y + l.h >= 0.999f) continue
+                renderer.solid(l.x, l.y, l.w, oy, 1f, 1f, 1f, 0.22f)
+                renderer.solid(l.x, l.y + l.h - oy, l.w, oy, 1f, 1f, 1f, 0.22f)
+                renderer.solid(l.x, l.y, ox, l.h, 1f, 1f, 1f, 0.22f)
+                renderer.solid(l.x + l.w - ox, l.y, ox, l.h, 1f, 1f, 1f, 0.22f)
+            }
+            if (!selection) {
+                // Formato que não está em edição: só a borda da tela, mais apagada
+                renderer.solid(0f, 0f, 1f, 1.5f * oy, 1f, 1f, 1f, 0.2f)
+                renderer.solid(0f, 1f - 1.5f * oy, 1f, 1.5f * oy, 1f, 1f, 1f, 0.2f)
+                renderer.solid(0f, 0f, 1.5f * ox, 1f, 1f, 1f, 1f, 0.2f)
+                renderer.solid(1f - 1.5f * ox, 0f, 1.5f * ox, 1f, 1f, 1f, 1f, 0.2f)
+            }
+        }
         if (selection) {
             // Contorno da cena (guia — não aparece na live nem na gravação)
             val ox = 1.5f / vpW
@@ -1118,28 +1142,46 @@ void main() {
 
         private const val GAP = 0.05f
 
-        /** Proporção (largura/altura) da prévia para os formatos ligados. */
-        fun previewAspect(formats: String) = when (formats) {
-            "v" -> 9f / 16f
-            "hv" -> 16f / 9f + GAP + 9f / 16f
-            else -> 16f / 9f
-        }
+        /** Proporção (largura/altura) de uma prévia de formato único. */
+        fun previewAspect(formats: String) = if (formats == "v") 9f / 16f else 16f / 9f
 
-        /** Onde cada formato aparece dentro da prévia (coordenadas da tela, origem no alto à esquerda). */
+        /**
+         * Onde cada formato aparece dentro da prévia (coordenadas da tela, origem no alto à esquerda).
+         * Com os dois: lado a lado (tablet deitado) ou um em cima do outro (tablet em pé),
+         * o que deixar as telas maiores.
+         */
         fun previewRegions(pw: Int, ph: Int, formats: String): List<PreviewRegion> {
-            val a = previewAspect(formats)
-            var hgt = ph.toFloat()
-            if (hgt * a > pw) hgt = pw / a
-            val x0 = (pw - hgt * a) / 2f
-            val y0 = ((ph - hgt) / 2f).toInt()
-            val hh = hgt.toInt()
-            return when (formats) {
-                "v" -> listOf(PreviewRegion(x0.toInt(), y0, (hgt * 9f / 16f).toInt(), hh, true))
-                "hv" -> listOf(
-                    PreviewRegion(x0.toInt(), y0, (hgt * 16f / 9f).toInt(), hh, false),
-                    PreviewRegion((x0 + hgt * (16f / 9f + GAP)).toInt(), y0, (hgt * 9f / 16f).toInt(), hh, true),
+            val W = pw.toFloat(); val H = ph.toFloat()
+            fun fit(a: Float): Pair<Float, Float> { var w = W; var h = w / a; if (h > H) { h = H; w = h * a }; return w to h }
+            when (formats) {
+                "h", "v" -> {
+                    val (w, h) = fit(previewAspect(formats))
+                    return listOf(PreviewRegion(((W - w) / 2).toInt(), ((H - h) / 2).toInt(), w.toInt(), h.toInt(), formats == "v"))
+                }
+            }
+            // Lado a lado: mesma altura u → larguras u·16/9 e u·9/16
+            val sideU = minOf(H, W / (16f / 9f + GAP + 9f / 16f))
+            // Em cima/embaixo: horizontal com largura t (altura t·9/16) e vertical com altura t (largura t·9/16)
+            val stackT = minOf(W, H / (9f / 16f + GAP + 1f))
+            val sideArea = sideU * sideU * (16f / 9f + 9f / 16f)
+            val stackArea = stackT * stackT * (9f / 16f) * 2f
+            return if (sideArea >= stackArea) {
+                val u = sideU
+                val total = u * (16f / 9f + GAP + 9f / 16f)
+                val x0 = (W - total) / 2f
+                val y0 = ((H - u) / 2f).toInt()
+                listOf(
+                    PreviewRegion(x0.toInt(), y0, (u * 16f / 9f).toInt(), u.toInt(), false),
+                    PreviewRegion((x0 + u * (16f / 9f + GAP)).toInt(), y0, (u * 9f / 16f).toInt(), u.toInt(), true),
                 )
-                else -> listOf(PreviewRegion(x0.toInt(), y0, (hgt * 16f / 9f).toInt(), hh, false))
+            } else {
+                val t = stackT
+                val total = t * (9f / 16f + GAP + 1f)
+                val y0 = (H - total) / 2f
+                listOf(
+                    PreviewRegion(((W - t) / 2f).toInt(), y0.toInt(), t.toInt(), (t * 9f / 16f).toInt(), false),
+                    PreviewRegion(((W - t * 9f / 16f) / 2f).toInt(), (y0 + t * (9f / 16f + GAP)).toInt(), (t * 9f / 16f).toInt(), t.toInt(), true),
+                )
             }
         }
 

@@ -197,6 +197,10 @@ class AspectFrameLayout @JvmOverloads constructor(c: Context, a: AttributeSet? =
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
         val h = MeasureSpec.getSize(heightMeasureSpec)
+        if (ratio <= 0f) { // 0 = ocupa todo o espaço
+            super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
+            return
+        }
         var tw = w
         var th = (w / ratio).toInt()
         if (MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED && th > h) {

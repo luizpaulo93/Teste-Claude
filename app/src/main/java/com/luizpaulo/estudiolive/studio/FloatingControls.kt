@@ -80,9 +80,13 @@ class FloatingControls(private val svc: StudioService) {
     private fun previewH(): Int {
         val e = svc.engine
         val inner = panelW - dp(28)
-        val vert = e.formats == "v" || (e.formats == "hv" && e.editV)
-        val ratio = if (vert) e.canvasW / e.canvasH.toFloat() else e.canvasH / e.canvasW.toFloat()
-        return (inner * ratio).toInt().coerceAtMost((screen().second * if (vert) 0.45f else 0.35f).toInt())
+        // Formato duplo: as duas miniaturas lado a lado (mesma altura)
+        val ratio = when (e.formats) {
+            "v" -> 16f / 9f
+            "hv" -> 1f / (16f / 9f + 0.05f + 9f / 16f)
+            else -> 9f / 16f
+        }
+        return (inner * ratio).toInt().coerceAtMost((screen().second * if (e.formats == "v") 0.45f else 0.35f).toInt())
     }
 
     private val bs get() = dp(52)

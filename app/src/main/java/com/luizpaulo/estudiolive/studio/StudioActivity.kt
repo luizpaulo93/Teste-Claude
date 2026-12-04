@@ -143,6 +143,8 @@ class StudioActivity : AppCompatActivity() {
         previewBox = findViewById(R.id.previewBox)
         btnFormat = findViewById(R.id.btnFormat)
         btnFormat.setOnClickListener { formatDialog() }
+        // A prévia fica acima da barra de botões (nada escondido atrás dela).
+        findViewById<View>(R.id.bar).addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updatePreviewPadding() }
         bar = findViewById(R.id.bar)
         pill = findViewById(R.id.pill)
         sceneBar = findViewById(R.id.sceneBar)
@@ -571,10 +573,17 @@ class StudioActivity : AppCompatActivity() {
 
     // ---------- Tela limpa (para o Meet) ----------
 
+    private fun updatePreviewPadding() {
+        if (!::previewBox.isInitialized || !::bar.isInitialized) return
+        val pad = if (bar.visibility == View.VISIBLE && bar.height > 0) bar.height + dp(20) else 0
+        if (previewBox.paddingBottom != pad) previewBox.setPadding(0, 0, 0, pad)
+    }
+
     private fun setClean(on: Boolean) {
         clean = on
         engine?.showSelection = !on
         bar.visibility = if (on || inPip) View.GONE else View.VISIBLE
+        updatePreviewPadding()
         val c = WindowCompat.getInsetsController(window, window.decorView)
         if (on) {
             c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -1960,7 +1969,7 @@ class StudioActivity : AppCompatActivity() {
     private fun applyFormats(f: String) {
         Prefs.setFormats(this, f)
         engine?.formats = f
-        previewBox.ratio = Engine.previewAspect(f)
+        previewBox.ratio = 0f // ocupa a área toda; o motor distribui os formatos dentro
         when (f) {
             "v" -> Studio.editV = true
             "h" -> Studio.editV = false
