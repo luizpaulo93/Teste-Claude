@@ -172,11 +172,8 @@ class StudioActivity : AppCompatActivity() {
         findViewById<View>(R.id.btnSources).setOnClickListener { showSources() }
         findViewById<View>(R.id.btnAudio).setOnClickListener { showAudio() }
         findViewById<View>(R.id.btnSettings).setOnClickListener { showSettings() }
-        findViewById<View>(R.id.btnClean).setOnClickListener { setClean(true) }
-        findViewById<View>(R.id.btnPip).setOnClickListener {
-            if (Settings.canDrawOverlays(this)) moveTaskToBack(true)
-            else askOverlay(force = true)
-        }
+        findViewById<View>(R.id.btnQuality).setOnClickListener { qualityDialog() }
+        androidx.appcompat.widget.TooltipCompat.setTooltipText(findViewById(R.id.btnQuality), "Qualidade da gravação e da live")
         btnRec.setOnClickListener { toggleRec() }
         btnShare.setOnClickListener { if (engine?.lan == null) startShare() else shareDialog() }
         pill.setOnClickListener { if (engine?.lan != null) shareDialog() }
@@ -2016,9 +2013,8 @@ class StudioActivity : AppCompatActivity() {
         box.addView(label("Qualidade da gravação"))
         box.addView(recQ)
         box.addView(recHint)
-        box.addView(label("Transmissão"))
+        box.addView(label("Resolução do estúdio (prévia e rede)"))
         box.addView(res)
-        box.addView(kbps)
         box.addView(manual, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
         box.addView(server)
         box.addView(key)
@@ -2152,6 +2148,24 @@ class StudioActivity : AppCompatActivity() {
                     1 -> { Studio.select(l.id); if (panel != PANEL_SOURCES) showSources() else fillSources() }
                 }
             }
+            .show()
+    }
+
+    /** Qualidade usada na gravação e na live do YouTube. */
+    private fun qualityDialog() {
+        val opts = arrayOf(
+            "Econômica — 720p · 30 qps · 5 Mb/s",
+            "Equilibrada — 1080p · 30 qps · 7 Mb/s",
+            "Máxima — 1440p (2560×1440) · 60 qps · 12 Mb/s",
+        )
+        val busy = engine?.recorder != null || engine?.rtmp != null
+        MaterialAlertDialogBuilder(this).setTitle("Qualidade (gravação e live)")
+            .setSingleChoiceItems(opts, Prefs.recQuality(this)) { d, i ->
+                Prefs.setRecQuality(this, i)
+                d.dismiss()
+                toast(if (busy) "Vale a partir da próxima gravação/live" else opts[i].substringBefore(" —") + " selecionada")
+            }
+            .setNegativeButton("Fechar", null)
             .show()
     }
 

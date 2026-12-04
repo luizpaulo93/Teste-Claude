@@ -87,7 +87,7 @@ class RtmpOutput(
                 if (!s.video || !s.key) return
                 val vf = chain.videoFormat ?: return
                 val af = engine.audioFormat ?: return
-                queue.add(Pkt(18, 0, Flv.metadata(chain.w, chain.h, kbpsTarget)))
+                queue.add(Pkt(18, 0, Flv.metadata(if (chain.streamW > 0) chain.streamW else chain.w, if (chain.streamH > 0) chain.streamH else chain.h, kbpsTarget)))
                 queue.add(Pkt(9, 0, Flv.avcSequenceHeader(vf)))
                 queue.add(Pkt(8, 0, Flv.aacSequenceHeader(af)))
                 headers = true

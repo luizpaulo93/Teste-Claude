@@ -610,7 +610,8 @@ class Engine(private val ctx: Context) {
             for (out in arrayOf(c.streamOut, c.recOut, lanO)) {
                 if (out == null || out.surface == EGL14.EGL_NO_SURFACE) continue
                 // Gravação a 60 quadros/s usa todos os quadros; o resto (30) usa um sim, um não
-                if (!(out === c.recOut && c.recFps > FPS) && !encodeTick) continue
+                val fast = (out === c.recOut && c.recFps > FPS) || (out === c.streamOut && c.streamFps > FPS)
+                if (!fast && !encodeTick) continue
                 if (out === c.recOut && c.recFps < FPS) {
                     // Gravação com menos quadros por segundo: cada quadro recebe mais bytes
                     if (now - c.lastRecNs < 1_000_000_000L / c.recFps - 6_000_000L) continue
@@ -894,6 +895,9 @@ class Engine(private val ctx: Context) {
         @Volatile var recFormat: MediaFormat? = null
         @Volatile internal var recBudget: RecBudget? = null
         @Volatile internal var recFps = FPS
+        @Volatile internal var streamFps = FPS
+        @Volatile var streamW = 0
+        @Volatile var streamH = 0
         internal var lastRecNs = 0L
         val recLabel get() = recOut?.label ?: ""
         @Volatile internal var bytes = 0L
@@ -1145,26 +1149,29 @@ class Engine(private val ctx: Context) {
         val c = chain(v)
         if (c.rtmp != null) return
         ensureAudio()
-        val kbps = Prefs.bitrateKbps(ctx)
-        val out = try {
-            val enc = VideoEncoder(c.w, c.h, kbps * 1000, FPS, 2,
-                onFormat = { c.videoFormat = it }, onSample = { it.ch = c.tag; dispatch(it) })
-            VOut(enc, c.w, c.h, "H.264 ${canvasH}p")
-        } catch (e: Exception) {
-            // Alguns aparelhos não codificam 1080p em pé: cai para 720p.
-            Log.e(TAG, "stream ${c.w}x${c.h}", e)
-            val w = if (c.v) 720 else 1280
-            val h = if (c.v) 1280 else 720
+        // Mesma qualidade escolhida para a gravação (Econômica / Equilibrada / Máxima)
+        val (ph, pfps, pbps) = recPreset()
+        var out: VOut? = null
+        var kbps = pbps / 1000
+        for (h in listOf(ph, 1080, 720).filter { it <= ph }.distinct()) {
+            val long = h * 16 / 9
+            val ew = if (c.v) h else long
+            val eh = if (c.v) long else h
+            val fps = if (h == ph) pfps else FPS
+            val rate = (pbps.toLong() * h / ph).toInt()
             try {
-                val enc = VideoEncoder(w, h, kbps * 1000, FPS, 2,
+                val enc = VideoEncoder(ew, eh, rate, fps, 2,
                     onFormat = { c.videoFormat = it }, onSample = { it.ch = c.tag; dispatch(it) })
-                VOut(enc, w, h, "H.264 720p")
-            } catch (e2: Exception) {
-                Log.e(TAG, "stream 720p", e2)
-                releaseAudioIfIdle()
-                return
+                out = VOut(enc, ew, eh, "H.264 ${h}p${if (fps > 30) "60" else ""}")
+                c.streamFps = fps
+                c.streamW = ew; c.streamH = eh
+                kbps = rate / 1000
+                break
+            } catch (e: Exception) {
+                Log.e(TAG, "stream ${ew}x$eh", e)
             }
         }
+        if (out == null) { releaseAudioIfIdle(); return }
         attach(out)
         c.streamOut = out
         val r = RtmpOutput(this, c, server, key, kbps)
