@@ -405,7 +405,22 @@ class Engine(private val ctx: Context) {
         layerMatrix(l, s)
         val (rx, ry) = roundFor(l)
         if (l.blur > 0.01f) drawBlurred(l, s, x, y, w, h, o, rx, ry)
-        else renderer.draw(s.isOes, s.texId, x, y, w, h, tmpM, s.texMatrix, s.pack, o, o, o, o, rx, ry, keyFor(l))
+        else {
+            // Imagem bem maior que o espaço no vídeo (tela do tablet reduzida): suaviza a redução
+            var aaX = 0f
+            var aaY = 0f
+            if (s.isOes && s.pack == 0 && s.width > 0 && s.height > 0) {
+                val outW = w * curVpW
+                val outH = h * curVpH
+                if (outW > 1f && outH > 1f) {
+                    val srcW = s.width * (1f - l.cropL - l.cropR)
+                    val srcH = s.height * (1f - l.cropT - l.cropB)
+                    val ratio = maxOf(srcW, srcH) / maxOf(outW, outH)
+                    if (ratio > 1.15f) { aaX = 0.25f / outW; aaY = 0.25f / outH }
+                }
+            }
+            renderer.draw(s.isOes, s.texId, x, y, w, h, tmpM, s.texMatrix, s.pack, o, o, o, o, rx, ry, keyFor(l), aaX, aaY)
+        }
     }
 
     private var lastProgram: List<Layer>? = null
@@ -668,7 +683,12 @@ class Engine(private val ctx: Context) {
      * [editing] = prévia do app (mostra fontes ainda sem imagem, elementos escondidos em fantasma
      * e o contorno de cada elemento); [selection] = este é o formato em edição (alças).
      */
+    private var curVpW = 1920f
+    private var curVpH = 1080f
+
     private fun drawScene(layers: List<Layer>, selection: Boolean, vpW: Float, vpH: Float, fade: Boolean = true, editing: Boolean = selection, outline: Boolean = false) {
+        curVpW = vpW
+        curVpH = vpH
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
         val now = System.nanoTime()
@@ -980,7 +1000,7 @@ class Engine(private val ctx: Context) {
             val hevc = VideoEncoder.hardwareEncoder(VideoEncoder.HEVC, ew, eh)
             if (hevc != null) {
                 try {
-                    val enc = VideoEncoder(ew, eh, startBps, FPS, 6,
+                    val enc = VideoEncoder(ew, eh, startBps, FPS, 10,
                         onFormat = { c.recFormat = it }, onSample = { it.ch = c.tag; dispatch(it) },
                         mime = VideoEncoder.HEVC, cbr = false, codecName = hevc, rec = true)
                     c.recBudget = RecBudget(enc, budget)
@@ -991,7 +1011,7 @@ class Engine(private val ctx: Context) {
             }
             val avc = VideoEncoder.hardwareEncoder(VideoEncoder.MIME, ew, eh) ?: if (h <= 1080) null else continue
             try {
-                val enc = VideoEncoder(ew, eh, startBps, FPS, 6,
+                val enc = VideoEncoder(ew, eh, startBps, FPS, 10,
                     onFormat = { c.recFormat = it }, onSample = { it.ch = c.tag; dispatch(it) },
                     mime = VideoEncoder.MIME, cbr = false, codecName = avc, rec = true)
                 c.recBudget = RecBudget(enc, budget)

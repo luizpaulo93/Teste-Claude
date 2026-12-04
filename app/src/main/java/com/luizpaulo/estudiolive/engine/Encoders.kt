@@ -62,7 +62,7 @@ class VideoEncoder(
         }
     }
 
-    private fun format(width: Int, height: Int, bitrate: Int, fps: Int, iFrameSeconds: Int, cbr: Boolean, profile: Boolean): MediaFormat {
+    private fun format(width: Int, height: Int, bitrate: Int, fps: Int, iFrameSeconds: Int, cbr: Boolean, profile: Boolean, bFrames: Boolean = profile): MediaFormat {
         val f = MediaFormat.createVideoFormat(mime, width, height)
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
         f.setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
@@ -80,6 +80,8 @@ class VideoEncoder(
                 val cr = enc.complexityRange
                 if (cr != null && cr.upper > cr.lower) f.setInteger(MediaFormat.KEY_COMPLEXITY, cr.upper)
             }
+            // Gravação: quadros B (previsão nos dois sentidos) — mesma qualidade com bem menos bytes
+            if (bFrames && android.os.Build.VERSION.SDK_INT >= 29) f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 2)
             if (profile && mime == MIME) {
                 val high = caps.profileLevels.filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh }.maxByOrNull { it.level }
                 if (high != null) {
@@ -94,15 +96,21 @@ class VideoEncoder(
 
     init {
         codec.setCallback(callback, Handler(thread.looper))
-        try {
-            codec.configure(format(width, height, bitrate, fps, iFrameSeconds, cbr, rec), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        } catch (e: Exception) {
-            // Alguns aparelhos recusam perfil/complexidade: tenta de novo sem eles.
-            // Alguns aparelhos recusam o perfil "High": tenta de novo sem ele.
-            codec.reset()
-            setCallbackAgain()
-            codec.configure(format(width, height, bitrate, fps, iFrameSeconds, cbr, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        // Tenta do melhor para o mais simples: (perfil + esforço máximo + quadros B) →
+        // (sem quadros B) → (configuração básica). Alguns aparelhos recusam algumas opções.
+        val attempts = if (rec) listOf(true to true, true to false, false to false) else listOf(false to false)
+        var ok = false
+        for ((i, a) in attempts.withIndex()) {
+            try {
+                if (i > 0) { codec.reset(); setCallbackAgain() }
+                codec.configure(format(width, height, bitrate, fps, iFrameSeconds, cbr, a.first, a.second), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                ok = true
+                break
+            } catch (e: Exception) {
+                if (i == attempts.lastIndex) throw e
+            }
         }
+        if (!ok) throw IllegalStateException("codificador")
         inputSurface = codec.createInputSurface()
         codec.start()
     }
