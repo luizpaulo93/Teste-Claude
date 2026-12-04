@@ -45,7 +45,7 @@ object Studio {
     /** Dispara um elemento: entra, fica o tempo programado e sai. Cronômetro temporário conta e some no zero. */
     /** O elemento e suas cópias ligadas nos dois formatos (aparecem juntos). */
     private fun linked(l: Layer): List<Layer> {
-        if (!::storeH.isInitialized) return listOf(l)
+        if (!::storeH.isInitialized || !both) return listOf(l)
         val k = l.linkKey
         val all = (storeH.scenes[storeH.current].layers + storeV.scenes[storeV.current].layers).filter { it.linkKey == k }
         return if (all.isEmpty()) listOf(l) else all
@@ -221,12 +221,37 @@ object Studio {
     }
 
     /** Muda a camada num formato específico (sem depender do formato em edição). */
-    fun updateLayerFor(id: String, vertical: Boolean, save: Boolean = true, f: (Layer) -> Layer) {
+    /**
+     * Controlar os dois formatos ao mesmo tempo (popup no modo "os dois"): trocar de cena,
+     * mostrar/esconder elementos e camadas, mexer na webcam valem para os dois.
+     */
+    var both = false
+        set(v) { if (field != v) { field = v; listeners.forEach { it() } } }
+
+    /** Mesma cena (pela posição) nos dois formatos. */
+    fun selectSceneBoth(i: Int) {
+        if (i in storeH.scenes.indices) storeH.current = i
+        if (i in storeV.scenes.indices) storeV.current = i
+        selectedId = null
+        commit()
+    }
+
+    /** O equivalente do elemento no outro formato (cópia ligada). */
+    fun linkedIn(vertical: Boolean, l: Layer): Layer? = layersOf(vertical).firstOrNull { it.linkKey == l.linkKey && it.id != l.id }
+
+    /** Muda o elemento e, no modo "os dois", também a cópia dele no outro formato. */
+    fun updateLinked(id: String, f: (Layer) -> Layer) {
+        val l = current().layers.firstOrNull { it.id == id } ?: return
+        updateLayer(id, f = f)
+        if (both) linkedIn(!editV, l)?.let { updateLayerFor(it.id, !editV, f = f) }
+    }
+
+    fun updateLayerFor(id: String, vertical: Boolean, save: Boolean = true, notify: Boolean = true, f: (Layer) -> Layer) {
         val st = if (vertical) storeV else storeH
         val i = st.scenes.indexOfFirst { sc -> sc.layers.any { it.id == id } }
         if (i < 0) return
         st.scenes[i] = st.scenes[i].copy(layers = st.scenes[i].layers.map { if (it.id == id) f(it) else it })
-        commit(save)
+        commit(save, notify = notify)
     }
 
     /** Camadas da cena atual de um formato. */

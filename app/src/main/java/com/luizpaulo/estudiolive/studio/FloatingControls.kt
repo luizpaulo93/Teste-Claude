@@ -368,11 +368,21 @@ class FloatingControls(private val svc: StudioService) {
         val layers = Studio.current().layers
 
         // Formato duplo: escolhe qual estúdio controlar (cada um tem suas cenas e elementos)
-        body.addView(title(if (svc.engine.formats == "hv") (if (Studio.editV) "Cenas · vertical" else "Cenas · horizontal") else "Cenas"))
-        val sceneChips = Studio.scenes.mapIndexed { i, sc -> chip(sc.name, i == Studio.currentIndex) { Studio.selectScene(i) } }
-        body.addView(scrollRow(if (svc.engine.formats == "hv")
-            listOf(chip(if (Studio.editV) "▯ ⇄" else "▭ ⇄", true) { Studio.editV = !Studio.editV }) + sceneChips
-        else sceneChips))
+        val dual = svc.engine.formats == "hv"
+        if (!dual && Studio.both) Studio.both = false
+        if (dual) {
+            // Qual estúdio os controles mexem: horizontal, vertical ou os dois ao mesmo tempo
+            body.addView(title("Controlar"))
+            body.addView(grid(3, listOf(
+                chip("▭ Horizontal", !Studio.both && !Studio.editV) { Studio.both = false; Studio.editV = false },
+                chip("▯ Vertical", !Studio.both && Studio.editV) { Studio.both = false; Studio.editV = true },
+                chip("▭▯ Os dois", Studio.both) { Studio.both = true },
+            )))
+        }
+        body.addView(title("Cenas"))
+        body.addView(scrollRow(Studio.scenes.mapIndexed { i, sc ->
+            chip(sc.name, i == Studio.currentIndex) { if (Studio.both) Studio.selectSceneBoth(i) else Studio.selectScene(i) }
+        }))
 
         // Elementos temporários: toque mostra, toque de novo esconde (amarelo = na tela)
         val groups = Studio.groups()
@@ -409,7 +419,8 @@ class FloatingControls(private val svc: StudioService) {
             body.addView(title("Camadas"))
             body.addView(grid(2, main.map { l ->
                 chip((if (l.visible) "● " else "○ ") + short(l.name), l.visible) {
-                    Studio.updateLayer(l.id) { it.copy(visible = !it.visible) }
+                    val v = !l.visible
+                    Studio.updateLinked(l.id) { it.copy(visible = v) }
                 }
             }))
         }
@@ -429,8 +440,15 @@ class FloatingControls(private val svc: StudioService) {
                 var b = bottom(cv)
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(sb: SeekBar, p: Int, u: Boolean) {
-                        if (u) Studio.updateLayer(cam.id, save = false, notify = false) {
-                            resized(it, 0.08f + p / 100f * (maxW(it) - 0.08f), r, b)
+                        if (u) {
+                            Studio.updateLayer(cam.id, save = false, notify = false) {
+                                resized(it, 0.08f + p / 100f * (maxW(it) - 0.08f), r, b)
+                            }
+                            if (Studio.both) otherCam(cam)?.let { o ->
+                                Studio.updateLayerFor(o.id, !Studio.editV, save = false, notify = false) {
+                                    resized(it, 0.08f + p / 100f * (maxW(it) - 0.08f), right(it), bottom(it))
+                                }
+                            }
                         }
                     }
                     override fun onStartTrackingTouch(sb: SeekBar) {
@@ -462,7 +480,40 @@ class FloatingControls(private val svc: StudioService) {
     }
 
     /** Próximo canto: ↘ → ↙ → ↖ → ↗ → ↘ (encostada na quina da cena do estúdio) */
+    /** Próximo canto; no modo "os dois", a webcam do outro formato vai para o mesmo canto. */
     private fun nextCorner(id: String) {
+        val cam = Studio.current().layers.firstOrNull { it.id == id } ?: return
+        val target = cornerAfter(cam)
+        moveToCorner(id, Studio.editV, target)
+        if (Studio.both) otherCam(cam)?.let { moveToCorner(it.id, !Studio.editV, target) }
+    }
+
+    private fun otherCam(cam: Layer): Layer? {
+        val v = !Studio.editV
+        return Studio.linkedIn(v, cam) ?: Studio.layersOf(v).lastOrNull { it.type == cam.type && it.visible }
+    }
+
+    /** 0 = ↘, 1 = ↙, 2 = ↖, 3 = ↗ */
+    private fun cornerAfter(l: Layer): Int = when {
+        right(l) && bottom(l) -> 1
+        !right(l) && bottom(l) -> 2
+        !right(l) -> 3
+        else -> 0
+    }
+
+    private fun moveToCorner(id: String, vertical: Boolean, c: Int) {
+        Studio.updateLayerFor(id, vertical) { l ->
+            val (nx, ny) = when (c) {
+                0 -> 1f - l.w to 1f - l.h
+                1 -> 0f to 1f - l.h
+                2 -> 0f to 0f
+                else -> 1f - l.w to 0f
+            }
+            l.copy(x = nx, y = ny)
+        }
+    }
+
+    private fun nextCornerOld(id: String) {
         val m = 0f
         Studio.updateLayer(id) { l ->
             val (nx, ny) = when {
