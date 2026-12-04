@@ -770,8 +770,28 @@ class Engine(private val ctx: Context) {
      * Matriz da camada (aplicada às coordenadas da tela): preencher → cortar → espelhar → girar.
      * O corte é medido na imagem como ela aparece (já girada/espelhada).
      */
-    private fun layerMatrix(l: Layer, s: Source) {
+    /**
+     * Giro automático: a caixa do elemento mantém o formato (deitada ou em pé) que você escolheu.
+     * Se a imagem da tela/câmera virar para a outra orientação (tablet ou celular girou),
+     * ela gira 90° para caber na caixa, sem esticar.
+     */
+    private fun autoRot(l: Layer, s: Source, vertical: Boolean): Int {
+        if (l.type != SourceType.SCREEN && l.type != SourceType.REMOTE_CAMERA && l.type != SourceType.LOCAL_CAMERA) return 0
+        if (s.width <= 0 || s.height <= 0 || l.w <= 0f || l.h <= 0f) return 0
         val rot = (((s.baseRotation + l.rotation) % 360) + 360) % 360
+        var cw = s.width.toFloat()
+        var chh = s.height.toFloat()
+        if (rot % 180 == 90) { val t = cw; cw = chh; chh = t }
+        val canW = if (vertical) canvasH else canvasW
+        val canH = if (vertical) canvasW else canvasH
+        val boxA = (l.w * canW) / (l.h * canH)
+        val contA = cw / chh
+        // só gira quando a diferença de orientação é clara (evita ficar trocando em caixas quase quadradas)
+        return if ((boxA > 1.1f && contA < 0.91f) || (boxA < 0.91f && contA > 1.1f)) 90 else 0
+    }
+
+    private fun layerMatrix(l: Layer, s: Source) {
+        val rot = (((s.baseRotation + l.rotation + autoRot(l, s, drawV)) % 360) + 360) % 360
         val mirror = l.mirror xor s.baseMirror
         var cw = s.width.toFloat()
         var ch = s.height.toFloat()
@@ -803,10 +823,10 @@ class Engine(private val ctx: Context) {
     }
 
     /** Proporção (largura/altura) da imagem da fonte, já considerando giro e corte da camada. */
-    fun contentAspect(l: Layer): Float? {
+    fun contentAspect(l: Layer, vertical: Boolean = editV): Float? {
         val s = sources[l.sourceKey] ?: return null
         if (s.width <= 0 || s.height <= 0) return null
-        val rot = (((s.baseRotation + l.rotation) % 360) + 360) % 360
+        val rot = (((s.baseRotation + l.rotation + autoRot(l, s, vertical)) % 360) + 360) % 360
         var a = s.width.toFloat() / s.height
         if (rot % 180 == 90) a = 1f / a
         return a * (1f - l.cropL - l.cropR) / (1f - l.cropT - l.cropB).coerceAtLeast(0.02f)

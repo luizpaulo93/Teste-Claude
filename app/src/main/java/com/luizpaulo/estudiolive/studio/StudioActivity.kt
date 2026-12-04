@@ -303,7 +303,7 @@ class StudioActivity : AppCompatActivity() {
             if (l.type != SourceType.REMOTE_CAMERA && l.type != SourceType.LOCAL_CAMERA && l.type != SourceType.SCREEN &&
                 l.type != SourceType.IMAGE && l.type != SourceType.VIDEO) continue
             if (l.w > 1.001f || l.h > 1.001f || l.w <= 0f || l.h <= 0f) continue // fundo que cobre a tela
-            val a = e.contentAspect(l) ?: continue
+            val a = e.contentAspect(l, vert) ?: continue
             val ratio = if (vert) 9f / 16f else 16f / 9f
             val af = a / ratio
             if (kotlin.math.abs((l.w / l.h) / af - 1f) < 0.02f) continue
