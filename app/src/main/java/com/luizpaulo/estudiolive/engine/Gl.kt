@@ -151,7 +151,7 @@ class Renderer {
 
     /** layerM: giro/corte/espelho da camada; stM: matriz da textura; pack: transparência empacotada (câmera sem fundo). */
     fun draw(isOes: Boolean, tex: Int, x: Float, y: Float, w: Float, h: Float, layerM: FloatArray, stM: FloatArray, pack: Int, r: Float, g: Float, b: Float, a: Float,
-             roundX: Float = 0f, roundY: Float = 0f, key: FloatArray? = null, aaX: Float = 0f, aaY: Float = 0f, aaWide: Boolean = false) {
+             roundX: Float = 0f, roundY: Float = 0f, key: FloatArray? = null, aaX: Float = 0f, aaY: Float = 0f, aaTaps: Int = 0) {
         val p = if (isOes) oes else tex2d
         GLES20.glUseProgram(p.id)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -170,7 +170,7 @@ class Renderer {
             GLES20.glUniform1f(p.uSpill, 0f)
         }
         GLES20.glUniform4f(p.uTint, r, g, b, a)
-        if (p.uAA >= 0) GLES20.glUniform3f(p.uAA, aaX, aaY, if (aaWide) 1f else 0f)
+        if (p.uAA >= 0) GLES20.glUniform3f(p.uAA, aaX, aaY, aaTaps.toFloat())
         GLES20.glEnableVertexAttribArray(p.aPos)
         GLES20.glVertexAttribPointer(p.aPos, 2, GLES20.GL_FLOAT, false, 8, quad)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -218,18 +218,26 @@ vec4 chromaKey(vec4 c) {
   rgb = mix(rgb, vec3(luma), near * uSpill);
   return vec4(rgb * a * c.a, a * c.a);
 }
-uniform vec3 uAA;         // imagem reduzida (ex.: tela 2560 px → vídeo 1920 px): média de 4 (z=0) ou 9 pontos (z=1) por pixel, sem serrilhado
+uniform vec3 uAA;         // imagem reduzida (ex.: tela 2560 px → vídeo 1920 px): xy = passo entre amostras, z = amostras por eixo (2..4)
 vec4 tap(vec2 uv) { return texture2D(uTex, (uST * vec4((uLayerM * vec4(uv, 0.0, 1.0)).xy, 0.0, 1.0)).xy); }
 void main() {
   vec2 c = (uLayerM * vec4(vUv, 0.0, 1.0)).xy;
   if (uPack < 0.5) {
     vec4 t;
-    vec2 d = uAA.xy;
-    if (uAA.z > 0.5) {
-      t = (tap(vUv) * 4.0 + (tap(vUv + vec2(d.x, 0.0)) + tap(vUv - vec2(d.x, 0.0)) + tap(vUv + vec2(0.0, d.y)) + tap(vUv - vec2(0.0, d.y))) * 2.0
-        + tap(vUv + d) + tap(vUv - d) + tap(vUv + vec2(d.x, -d.y)) + tap(vUv + vec2(-d.x, d.y))) / 16.0;
-    } else if (d.x > 0.0) {
-      t = 0.25 * (tap(vUv - d) + tap(vUv + d) + tap(vUv + vec2(d.x, -d.y)) + tap(vUv + vec2(-d.x, d.y)));
+    if (uAA.z > 1.5) {
+      // Redução de qualidade (filtro de caixa): k×k amostras espalhadas pela área de cada pixel do vídeo
+      vec4 acc = vec4(0.0);
+      float n = 0.0;
+      for (int i = 0; i < 4; i++) {
+        if (float(i) >= uAA.z) break;
+        for (int j = 0; j < 4; j++) {
+          if (float(j) >= uAA.z) break;
+          vec2 o = (vec2(float(i), float(j)) - (uAA.z - 1.0) * 0.5) * uAA.xy;
+          acc += tap(vUv + o);
+          n += 1.0;
+        }
+      }
+      t = acc / n;
     } else {
       t = texture2D(uTex, (uST * vec4(c, 0.0, 1.0)).xy);
     }

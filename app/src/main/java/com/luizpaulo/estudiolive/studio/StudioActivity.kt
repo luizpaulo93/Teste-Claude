@@ -1874,6 +1874,8 @@ class StudioActivity : AppCompatActivity() {
         val recResList = listOf(720, 1080, 1440)
         val (recRes, recResIds) = group(listOf("720p", "1080p", "1440p"), recResList.indexOf(Prefs.recRes(this)).coerceAtLeast(1))
         val (recQ, recQIds) = group(listOf("Leve", "Equilibrado", "Máxima"), Prefs.recQuality(this))
+        val fpsList = listOf(15, 20, 24, 30)
+        val (recF, recFIds) = group(fpsList.map { "$it" }, fpsList.indexOf(Prefs.recFps(this)).let { if (it < 0) 2 else it })
         val recHint = TextView(this).apply {
             textSize = 12f; setTextColor(Color.parseColor("#9A9DA6")); setPadding(0, dp(4), 0, 0)
             text = "10 minutos ≈ 60 MB (Leve) · 100 MB (Equilibrado) · 200 MB (Máxima)"
@@ -1916,6 +1918,12 @@ class StudioActivity : AppCompatActivity() {
         box.addView(label("Gravação — tamanho do arquivo"))
         box.addView(recQ)
         box.addView(recHint)
+        box.addView(label("Gravação — quadros por segundo"))
+        box.addView(recF)
+        box.addView(TextView(this).apply {
+            text = "Menos quadros = mais bytes para cada imagem: texto e escrita mais limpos no mesmo tamanho. 24 é o recomendado para aulas."
+            setTextColor(Color.parseColor("#8A8D96")); textSize = 12f
+        })
         box.addView(label("Transmissão"))
         box.addView(res)
         box.addView(kbps)
@@ -1929,6 +1937,7 @@ class StudioActivity : AppCompatActivity() {
                 Prefs.setResolution(this, r)
                 Prefs.setRecRes(this, recResList[recResIds.indexOf(recRes.checkedButtonId).coerceAtLeast(0)])
                 Prefs.setRecQuality(this, recQIds.indexOf(recQ.checkedButtonId).coerceAtLeast(0))
+                Prefs.setRecFps(this, fpsList[recFIds.indexOf(recF.checkedButtonId).coerceAtLeast(0)])
                 Prefs.setBitrateKbps(this, kbps.text.toString().toIntOrNull()?.coerceIn(500, 20000) ?: 4500)
                 Prefs.setUseManualKey(this, manual.isChecked)
                 Prefs.setServer(this, server.text.toString().trim().ifEmpty { "rtmp://a.rtmp.youtube.com/live2" })

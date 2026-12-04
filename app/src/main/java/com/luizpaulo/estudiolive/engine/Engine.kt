@@ -409,7 +409,7 @@ class Engine(private val ctx: Context) {
             // Imagem bem maior que o espaço no vídeo (tela do tablet reduzida): suaviza a redução
             var aaX = 0f
             var aaY = 0f
-            var wide = false
+            var taps = 0
             if (s.isOes && s.pack == 0 && s.width > 0 && s.height > 0) {
                 val outW = w * curVpW
                 val outH = h * curVpH
@@ -417,11 +417,14 @@ class Engine(private val ctx: Context) {
                     val srcW = s.width * (1f - l.cropL - l.cropR)
                     val srcH = s.height * (1f - l.cropT - l.cropB)
                     val ratio = maxOf(srcW, srcH) / maxOf(outW, outH)
-                    if (ratio > 1.9f) { aaX = 0.36f / outW; aaY = 0.36f / outH; wide = true } // redução forte: 9 pontos
-                    else if (ratio > 1.05f) { aaX = 0.25f / outW; aaY = 0.25f / outH }
+                    if (ratio > 1.05f) {
+                        taps = kotlin.math.ceil(ratio + 0.5f).toInt().coerceIn(2, 4)
+                        aaX = 1f / (taps * outW)
+                        aaY = 1f / (taps * outH)
+                    }
                 }
             }
-            renderer.draw(s.isOes, s.texId, x, y, w, h, tmpM, s.texMatrix, s.pack, o, o, o, o, rx, ry, keyFor(l), aaX, aaY, wide)
+            renderer.draw(s.isOes, s.texId, x, y, w, h, tmpM, s.texMatrix, s.pack, o, o, o, o, rx, ry, keyFor(l), aaX, aaY, taps)
         }
     }
 
@@ -607,6 +610,11 @@ class Engine(private val ctx: Context) {
             val lanO = c.lanOut
             for (out in arrayOf(c.streamOut, c.recOut, lanO)) {
                 if (out == null || out.surface == EGL14.EGL_NO_SURFACE) continue
+                if (out === c.recOut && c.recFps < FPS) {
+                    // Gravação com menos quadros por segundo: cada quadro recebe mais bytes
+                    if (now - c.lastRecNs < 1_000_000_000L / c.recFps - 6_000_000L) continue
+                    c.lastRecNs = now
+                }
                 egl.makeCurrent(out.surface)
                 GLES20.glViewport(0, 0, out.w, out.h)
                 GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -884,6 +892,8 @@ class Engine(private val ctx: Context) {
         @Volatile var videoFormat: MediaFormat? = null
         @Volatile var recFormat: MediaFormat? = null
         @Volatile internal var recBudget: RecBudget? = null
+        @Volatile internal var recFps = FPS
+        internal var lastRecNs = 0L
         val recLabel get() = recOut?.label ?: ""
         val recBytes get() = recBudget?.totalBytes ?: 0L
         val busy get() = streamOut != null || recOut != null || lanOut != null
@@ -1030,6 +1040,9 @@ class Engine(private val ctx: Context) {
 
     /** Codificador da gravação: HEVC de hardware se houver, senão H.264 (perfil High). */
     private fun createRecEncoder(c: Chain): VOut {
+        c.recFps = Prefs.recFps(ctx).coerceIn(10, FPS)
+        c.lastRecNs = 0L
+        val fps = c.recFps
         val budget = recBudgetBytesPerSec()
         val startBps = ((budget - 12_000.0) * 8).toInt().coerceAtLeast(300_000)
         val wanted = Prefs.recRes(ctx)
@@ -1040,7 +1053,7 @@ class Engine(private val ctx: Context) {
             val hevc = VideoEncoder.hardwareEncoder(VideoEncoder.HEVC, ew, eh)
             if (hevc != null) {
                 try {
-                    val enc = VideoEncoder(ew, eh, startBps, FPS, 10,
+                    val enc = VideoEncoder(ew, eh, startBps, fps, 10,
                         onFormat = { c.recFormat = it }, onSample = { it.ch = c.tag; dispatch(it) },
                         mime = VideoEncoder.HEVC, cbr = false, codecName = hevc, rec = true)
                     c.recBudget = RecBudget(enc, budget)
@@ -1051,7 +1064,7 @@ class Engine(private val ctx: Context) {
             }
             val avc = VideoEncoder.hardwareEncoder(VideoEncoder.MIME, ew, eh) ?: if (h <= 1080) null else continue
             try {
-                val enc = VideoEncoder(ew, eh, startBps, FPS, 10,
+                val enc = VideoEncoder(ew, eh, startBps, fps, 10,
                     onFormat = { c.recFormat = it }, onSample = { it.ch = c.tag; dispatch(it) },
                     mime = VideoEncoder.MIME, cbr = false, codecName = avc, rec = true)
                 c.recBudget = RecBudget(enc, budget)

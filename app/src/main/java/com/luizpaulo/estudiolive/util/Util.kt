@@ -25,6 +25,9 @@ object Prefs {
     fun setRecRes(c: Context, v: Int) = p(c).edit().putInt("recres", v).apply()
     /** Tamanho do arquivo: 0 = leve, 1 = equilibrado, 2 = máxima qualidade. */
     fun recQuality(c: Context) = p(c).getInt("recq", 1)
+    /** Quadros por segundo da gravação (menos quadros = mais bytes para cada quadro, imagem mais limpa). */
+    fun recFps(c: Context) = p(c).getInt("recfps", 24)
+    fun setRecFps(c: Context, v: Int) = p(c).edit().putInt("recfps", v).apply()
     fun setRecQuality(c: Context, v: Int) = p(c).edit().putInt("recq", v).apply()
     fun bitrateKbps(c: Context) = p(c).getInt("kbps", 4500)
     fun setBitrateKbps(c: Context, v: Int) = p(c).edit().putInt("kbps", v).apply()
