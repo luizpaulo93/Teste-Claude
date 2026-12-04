@@ -80,7 +80,9 @@ class FloatingControls(private val svc: StudioService) {
     private fun previewH(): Int {
         val e = svc.engine
         val inner = panelW - dp(28)
-        return (inner * e.canvasH / e.canvasW.toFloat()).toInt().coerceAtMost((screen().second * 0.35f).toInt())
+        val vert = e.formats == "v" || (e.formats == "hv" && e.editV)
+        val ratio = if (vert) e.canvasW / e.canvasH.toFloat() else e.canvasH / e.canvasW.toFloat()
+        return (inner * ratio).toInt().coerceAtMost((screen().second * if (vert) 0.45f else 0.35f).toInt())
     }
 
     private val bs get() = dp(52)
@@ -264,20 +266,30 @@ class FloatingControls(private val svc: StudioService) {
     }
 
     private fun toggleQr() {
-        val url = svc.engine.lanUrl
+        val e = svc.engine
+        val url = e.lanUrl
         if (qrBox.visibility == View.VISIBLE || url == null) { hideQr(); return }
         qrBox.removeAllViews()
-        qrBox.addView(ImageView(svc).apply {
-            setImageBitmap(com.luizpaulo.estudiolive.net.LanShare.qr(url, 480))
-            background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.WHITE) }
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            setOnClickListener { hideQr() }
-        }, LinearLayout.LayoutParams(dp(200), dp(200)))
-        qrBox.addView(TextView(svc).apply {
-            text = url.removePrefix("http://")
-            textSize = 18f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0)
-        })
+        val active = listOf(e.chH, e.chV).filter { it.lanUrl != null }
+        val row = LinearLayout(svc).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        for (c in active) {
+            val u = c.lanUrl ?: continue
+            val col = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(4), 0, dp(4), 0) }
+            val sz = if (active.size > 1) 140 else 200
+            col.addView(ImageView(svc).apply {
+                setImageBitmap(com.luizpaulo.estudiolive.net.LanShare.qr(u, 480))
+                background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.WHITE) }
+                setPadding(dp(6), dp(6), dp(6), dp(6))
+                setOnClickListener { hideQr() }
+            }, LinearLayout.LayoutParams(dp(sz), dp(sz)))
+            col.addView(TextView(svc).apply {
+                text = (if (active.size > 1) (if (c.v) "▯ " else "▭ ") else "") + u.removePrefix("http://")
+                textSize = if (active.size > 1) 13f else 18f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0)
+            })
+            row.addView(col)
+        }
+        qrBox.addView(row)
         qrUrl = url
         qrBox.visibility = View.VISIBLE
         layoutWindow()
@@ -385,7 +397,7 @@ class FloatingControls(private val svc: StudioService) {
         }
 
         // Camadas: aparecer / sumir
-        val main = layers.filter { !it.temp && it.type != SourceType.CAPTIONS && it.type != SourceType.TIMER }.asReversed()
+        val main = Studio.viewLayers().filter { !it.temp && it.type != SourceType.CAPTIONS && it.type != SourceType.TIMER }.asReversed()
         if (main.isNotEmpty()) {
             body.addView(title("Camadas"))
             body.addView(grid(2, main.map { l ->
@@ -398,15 +410,23 @@ class FloatingControls(private val svc: StudioService) {
         // Webcam: um botão leva para o próximo canto; a barra ajusta o tamanho fino.
         val cam = StudioControl.cameraLayer()
         if (cam != null) {
+            val cv = Studio.view(cam)
             body.addView(title("Webcam"))
             val row = LinearLayout(svc).apply { gravity = Gravity.CENTER_VERTICAL }
-            row.addView(chip("Canto " + cornerArrow(cam), false) { nextCorner(cam.id) }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
+            if (svc.engine.formats == "hv") {
+                // Qual formato os controles mexem (e qual a prévia mostra)
+                row.addView(chip(if (Studio.editV) "▯" else "▭", true) {
+                    Studio.editV = !Studio.editV
+                    preview.layoutParams = (preview.layoutParams as LinearLayout.LayoutParams).apply { height = previewH() }
+                }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+            }
+            row.addView(chip("Canto " + cornerArrow(cv), false) { nextCorner(cam.id) }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
             row.addView(SeekBar(svc).apply {
                 max = 100
-                val mw = maxW(cam)
-                progress = (((cam.w - 0.08f) / (mw - 0.08f).coerceAtLeast(0.01f)) * 100).toInt().coerceIn(0, 100)
-                var r = right(cam)
-                var b = bottom(cam)
+                val mw = maxW(cv)
+                progress = (((cv.w - 0.08f) / (mw - 0.08f).coerceAtLeast(0.01f)) * 100).toInt().coerceIn(0, 100)
+                var r = right(cv)
+                var b = bottom(cv)
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(sb: SeekBar, p: Int, u: Boolean) {
                         if (u) Studio.updateLayer(cam.id, save = false, notify = false) {
@@ -416,7 +436,7 @@ class FloatingControls(private val svc: StudioService) {
                     override fun onStartTrackingTouch(sb: SeekBar) {
                         svc.engine.interacting = true
                         // O canto é decidido no início do gesto e não muda durante o arraste.
-                        Studio.current().layers.firstOrNull { it.id == cam.id }?.let { r = right(it); b = bottom(it) }
+                        Studio.current().layers.firstOrNull { it.id == cam.id }?.let { Studio.view(it) }?.let { r = right(it); b = bottom(it) }
                     }
                     override fun onStopTrackingTouch(sb: SeekBar) { svc.engine.interacting = false; Studio.save() }
                 })

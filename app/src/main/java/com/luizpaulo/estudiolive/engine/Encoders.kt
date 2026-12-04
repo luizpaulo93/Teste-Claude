@@ -12,7 +12,10 @@ import android.view.Surface
 import java.nio.ByteOrder
 
 /** rec = vídeo do codificador da gravação (o da transmissão tem rec = false). */
-class Sample(val video: Boolean, val data: ByteArray, val ptsUs: Long, val key: Boolean, val rec: Boolean = false)
+class Sample(val video: Boolean, val data: ByteArray, val ptsUs: Long, val key: Boolean, val rec: Boolean = false) {
+    /** Formato do vídeo: 0 = horizontal, 1 = vertical. */
+    @Volatile var ch: Int = 0
+}
 
 interface MediaSink {
     fun onSample(s: Sample)

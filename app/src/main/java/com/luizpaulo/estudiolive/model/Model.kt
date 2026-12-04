@@ -71,6 +71,13 @@ data class Layer(
     val keySmooth: Float = 0.3f,
     /** Remoção do reflexo da cor nas bordas, 0..1. */
     val keySpill: Float = 0.6f,
+    // ----- Formato vertical (9:16): posição/tamanho próprios e se aparece -----
+    /** -1 = automático (calculado a partir do horizontal). */
+    val vx: Float = -1f,
+    val vy: Float = -1f,
+    val vw: Float = -1f,
+    val vh: Float = -1f,
+    val vVisible: Boolean = true,
 ) {
     val hasCrop get() = cropL > 0f || cropT > 0f || cropR > 0f || cropB > 0f
 
@@ -104,6 +111,8 @@ data class Layer(
         .put("timerMode", timerMode).put("timerSecs", timerSecs)
         .put("chroma", chroma).put("keyColor", keyColor).put("keySim", keySim.toDouble())
         .put("keySmooth", keySmooth.toDouble()).put("keySpill", keySpill.toDouble())
+        .put("vx", vx.toDouble()).put("vy", vy.toDouble()).put("vw", vw.toDouble()).put("vh", vh.toDouble())
+        .put("vVisible", vVisible)
 
     companion object {
         fun fromJson(o: JSONObject) = Layer(
@@ -150,8 +159,62 @@ data class Layer(
             keySim = o.optDouble("keySim", 0.55).toFloat(),
             keySmooth = o.optDouble("keySmooth", 0.3).toFloat(),
             keySpill = o.optDouble("keySpill", 0.6).toFloat(),
+            vx = o.optDouble("vx", -1.0).toFloat(),
+            vy = o.optDouble("vy", -1.0).toFloat(),
+            vw = o.optDouble("vw", -1.0).toFloat(),
+            vh = o.optDouble("vh", -1.0).toFloat(),
+            vVisible = o.optBoolean("vVisible", true),
         )
     }
+}
+
+// ---------- Dois formatos: horizontal (16:9) e vertical (9:16) ----------
+// Os elementos são os mesmos nos dois; só a posição/tamanho e o "aparece ou não" são de cada formato.
+
+val Layer.hasOwnV get() = vw > 0f && vh > 0f
+
+/** A camada vista no formato vertical (x/y/w/h e visible do vertical). */
+fun Layer.asV(): Layer {
+    if (hasOwnV) return copy(x = vx, y = vy, w = vw, h = vh, visible = vVisible)
+    val r = autoV()
+    return copy(x = r[0], y = r[1], w = r[2], h = r[3], visible = vVisible)
+}
+
+/** Grava no formato vertical o que foi editado na visão vertical [e]; o horizontal fica como estava. */
+fun Layer.withV(e: Layer): Layer =
+    e.copy(x = x, y = y, w = w, h = h, visible = visible, vx = e.x, vy = e.y, vw = e.w, vh = e.h, vVisible = e.visible)
+
+/**
+ * Posição automática no vertical: mesmo tamanho em pixels (sem distorcer), no mesmo canto.
+ * Fundos de tela cheia cobrem o vertical; a tela do tablet ocupa a largura, no alto.
+ */
+private fun Layer.autoV(): FloatArray {
+    val full = w >= 0.97f && h >= 0.97f
+    val aspectPx = (w * 16f) / (h * 9f).coerceAtLeast(0.0001f) // largura/altura em pixels no horizontal
+    if (full && (type == SourceType.COLOR || type == SourceType.IMAGE || type == SourceType.VIDEO)) {
+        // cobre a tela vertical inteira mantendo a proporção (sobra cortada nas laterais)
+        val vwF = aspectPx * 16f / 9f
+        return floatArrayOf((1f - vwF) / 2f, 0f, vwF, 1f)
+    }
+    if (full && type == SourceType.SCREEN) {
+        val vhF = (9f / 16f) / aspectPx
+        return floatArrayOf(0f, 0.1f, 1f, vhF)
+    }
+    var nw = w * 16f / 9f
+    var nh = h * 9f / 16f
+    if (nw > 0.96f) { val k = 0.96f / nw; nw *= k; nh *= k }
+    if (nh > 1f) { val k = 1f / nh; nw *= k; nh *= k }
+    val nx = when {
+        x + w >= 0.985f -> 1f - nw
+        x <= 0.015f -> 0f
+        else -> ((x + w / 2f) - nw / 2f).coerceIn(0f, 1f - nw)
+    }
+    val ny = when {
+        y + h >= 0.985f -> 1f - nh
+        y <= 0.015f -> 0f
+        else -> ((y + h / 2f) - nh / 2f).coerceIn(0f, 1f - nh)
+    }
+    return floatArrayOf(nx, ny, nw, nh)
 }
 
 data class Scene(val id: String = newId(), val name: String, val layers: List<Layer> = emptyList()) {

@@ -21,6 +21,7 @@ import com.luizpaulo.estudiolive.model.Layer
 import com.luizpaulo.estudiolive.model.SourceType
 import com.luizpaulo.estudiolive.model.isDynamicText
 import com.luizpaulo.estudiolive.net.LanShare
+import com.luizpaulo.estudiolive.model.asV
 import com.luizpaulo.estudiolive.util.ImageLoader
 import com.luizpaulo.estudiolive.util.Prefs
 import com.luizpaulo.estudiolive.util.TextRenderer
@@ -67,11 +68,8 @@ class Engine(private val ctx: Context) {
     @Volatile var screenVisible = true
 
     private var audioEnc: AudioEncoder? = null
-    @Volatile var videoFormat: MediaFormat? = null
     @Volatile var audioFormat: MediaFormat? = null
     private val sinks = CopyOnWriteArrayList<MediaSink>()
-    @Volatile var rtmp: RtmpOutput? = null; private set
-    @Volatile var recorder: Mp4Output? = null; private set
 
     private val placeholders = HashMap<String, Triple<Int, Int, Int>>()
     private val flipM = FloatArray(16).also {
@@ -97,7 +95,7 @@ class Engine(private val ctx: Context) {
         audio.wantSystem = Prefs.sysAudio(ctx)
     }
 
-    val isEncoding get() = streamOut != null || recOut != null || lanOut != null
+    val isEncoding get() = chH.busy || chV.busy
 
     fun setResolution(h: Int) {
         if (isEncoding) return
@@ -227,14 +225,19 @@ class Engine(private val ctx: Context) {
     // Troca de cena: a cena anterior é "fotografada" e some suavemente sobre a nova.
     // Mudança grande de posição/tamanho (ex.: botão de canto): a camada desliza até o lugar novo.
 
+    /** Desenhando o formato vertical agora (troca largura/altura da tela). */
+    private var drawV = false
+    private fun cw() = if (drawV) canvasH else canvasW
+    private fun ch() = if (drawV) canvasW else canvasH
+
     @Volatile var sceneKey: String = ""
     /** Verdadeiro enquanto o dedo está arrastando/redimensionando na prévia (sem animação). */
     @Volatile var interacting = false
     private var lastSceneKey = ""
     private var lastLayers: List<Layer> = emptyList()
-    private var snap: IntArray? = null
-    private var snapW = 0
-    private var snapH = 0
+    private var snapH: IntArray? = null
+    private var snapV: IntArray? = null
+    private var snapSize = 0
     private var fadeStart = 0L
     private val shownRect = HashMap<String, FloatArray>()
     private val rectAnim = HashMap<String, FloatArray>()
@@ -256,20 +259,30 @@ class Engine(private val ctx: Context) {
         lastLayers = layers
         if (first || prev.isEmpty()) return
         try {
-            if (snap == null || snapW != canvasW || snapH != canvasH) {
-                snap?.let { GLES20.glDeleteFramebuffers(1, intArrayOf(it[0]), 0); GLES20.glDeleteTextures(1, intArrayOf(it[1]), 0) }
-                snap = fbo(canvasW, canvasH); snapW = canvasW; snapH = canvasH
+            if (snapSize != canvasH) {
+                for (f in listOfNotNull(snapH, snapV)) { GLES20.glDeleteFramebuffers(1, intArrayOf(f[0]), 0); GLES20.glDeleteTextures(1, intArrayOf(f[1]), 0) }
+                snapH = null; snapV = null
+                snapSize = canvasH
             }
-            val f = snap!!
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, f[0])
-            GLES20.glViewport(0, 0, snapW, snapH)
-            GLES20.glClearColor(0f, 0f, 0f, 1f)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            drawScene(prev.filter { it.type != SourceType.CAPTIONS }, false, snapW.toFloat(), snapH.toFloat(), fade = false)
+            val old = prev.filter { it.type != SourceType.CAPTIONS }
+            for (vert in booleanArrayOf(false, true)) {
+                if (vert && !(formats.contains('v') || chV.busy)) continue
+                val w = if (vert) canvasH else canvasW
+                val h = if (vert) canvasW else canvasH
+                val f = (if (vert) snapV else snapH) ?: fbo(w, h).also { if (vert) snapV = it else snapH = it }
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, f[0])
+                GLES20.glViewport(0, 0, w, h)
+                GLES20.glClearColor(0f, 0f, 0f, 1f)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                drawV = vert
+                drawScene(if (vert) old.map { it.asV() } else old, false, w.toFloat(), h.toFloat(), fade = false)
+                drawV = false
+            }
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             fadeStart = now
         } catch (e: Exception) {
             Log.e(TAG, "transição", e)
+            drawV = false
             fadeStart = 0L
         }
     }
@@ -279,7 +292,7 @@ class Engine(private val ctx: Context) {
         if (fadeStart == 0L) return
         val t = (now - fadeStart) / SCENE_FADE_NS.toFloat()
         if (t >= 1f) { fadeStart = 0L; return }
-        val f = snap ?: return
+        val f = (if (drawV) snapV else snapH) ?: return
         val a = 1f - easeIO(t)
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
@@ -288,25 +301,26 @@ class Engine(private val ctx: Context) {
 
     /** Posição exibida da camada: desliza suavemente quando ela pula para outro lugar. */
     private fun movedRect(l: Layer, now: Long): FloatArray {
-        val cur = shownRect.getOrPut(l.id) { floatArrayOf(l.x, l.y, l.w, l.h) }
-        var a = rectAnim[l.id]
+        val id = if (drawV) l.id + "|v" else l.id
+        val cur = shownRect.getOrPut(id) { floatArrayOf(l.x, l.y, l.w, l.h) }
+        var a = rectAnim[id]
         val tx = a?.get(4) ?: cur[0]; val ty = a?.get(5) ?: cur[1]; val tw = a?.get(6) ?: cur[2]; val th = a?.get(7) ?: cur[3]
         if (tx != l.x || ty != l.y || tw != l.w || th != l.h) {
             val jump = maxOf(kotlin.math.abs(l.x - cur[0]), kotlin.math.abs(l.y - cur[1]), kotlin.math.abs(l.w - cur[2]), kotlin.math.abs(l.h - cur[3]))
             if (jump > 0.03f && !interacting) {
                 a = floatArrayOf(cur[0], cur[1], cur[2], cur[3], l.x, l.y, l.w, l.h)
-                rectAnim[l.id] = a
-                rectStart[l.id] = now
+                rectAnim[id] = a
+                rectStart[id] = now
             } else {
-                rectAnim.remove(l.id)
+                rectAnim.remove(id)
                 cur[0] = l.x; cur[1] = l.y; cur[2] = l.w; cur[3] = l.h
                 a = null
             }
         }
         if (a != null) {
-            val t = (now - (rectStart[l.id] ?: now)) / MOVE_NS.toFloat()
+            val t = (now - (rectStart[id] ?: now)) / MOVE_NS.toFloat()
             if (t >= 1f) {
-                rectAnim.remove(l.id)
+                rectAnim.remove(id)
                 cur[0] = a[4]; cur[1] = a[5]; cur[2] = a[6]; cur[3] = a[7]
             } else {
                 val e = easeIO(t)
@@ -529,19 +543,27 @@ class Engine(private val ctx: Context) {
         checkSceneChange(layers, now)
         // Prévia a 60 quadros/s (mais responsiva); gravação e live a 30.
         encodeTick = !encodeTick
-        val lanO = lanOut
-        for (out in arrayOf(streamOut, recOut, lanO)) {
+        val fm = formats
+        val needV = chV.busy || fm.contains('v')
+        val vLayers = if (needV) layers.map { it.asV() } else emptyList()
+        for (c in chains) {
             if (!encodeTick) break
-            if (out == null || out.surface == EGL14.EGL_NO_SURFACE) continue
-            egl.makeCurrent(out.surface)
-            GLES20.glViewport(0, 0, out.w, out.h)
-            GLES20.glClearColor(0f, 0f, 0f, 1f)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            // Na rede vai só a cena: sem legendas.
-            val ls = if (out === lanO) layers.filter { it.type != SourceType.CAPTIONS } else layers
-            drawScene(ls, false, out.w.toFloat(), out.h.toFloat())
-            egl.setTime(out.surface, now)
-            egl.swap(out.surface)
+            val lanO = c.lanOut
+            for (out in arrayOf(c.streamOut, c.recOut, lanO)) {
+                if (out == null || out.surface == EGL14.EGL_NO_SURFACE) continue
+                egl.makeCurrent(out.surface)
+                GLES20.glViewport(0, 0, out.w, out.h)
+                GLES20.glClearColor(0f, 0f, 0f, 1f)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                drawV = c.v
+                val base = if (c.v) vLayers else layers
+                // Na rede vai só a cena: sem legendas.
+                val ls = if (out === lanO) base.filter { it.type != SourceType.CAPTIONS } else base
+                drawScene(ls, false, out.w.toFloat(), out.h.toFloat())
+                drawV = false
+                egl.setTime(out.surface, now)
+                egl.swap(out.surface)
+            }
         }
         for ((key, p) in previews) {
             if (p.w <= 0 || p.h <= 0) continue
@@ -557,11 +579,15 @@ class Engine(private val ctx: Context) {
                 } else {
                     GLES20.glClearColor(0f, 0f, 0f, 1f)
                     GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                    var vw = p.w
-                    var vh = p.w * canvasH / canvasW
-                    if (vh > p.h) { vh = p.h; vw = p.h * canvasW / canvasH }
-                    GLES20.glViewport((p.w - vw) / 2, (p.h - vh) / 2, vw, vh)
-                    drawScene(layers, key == MAIN && showSelection, vw.toFloat(), vh.toFloat())
+                    // Tela do app: os formatos ligados lado a lado. Janelinha: o formato em edição.
+                    val f = if (key == MAIN) fm else if (fm == "hv") (if (editV) "v" else "h") else fm
+                    for (r in previewRegions(p.w, p.h, f)) {
+                        GLES20.glViewport(r.x, p.h - r.y - r.h, r.w, r.h)
+                        drawV = r.vertical
+                        val sel = key == MAIN && showSelection && r.vertical == (if (fm == "hv") editV else fm == "v")
+                        drawScene(if (r.vertical) vLayers else layers, sel, r.w.toFloat(), r.h.toFloat())
+                        drawV = false
+                    }
                 }
                 egl.swap(p.egl)
             } catch (e: Exception) {
@@ -573,8 +599,8 @@ class Engine(private val ctx: Context) {
     /** Raio dos cantos em coordenadas da camada (x, y). */
     private fun roundFor(l: Layer): Pair<Float, Float> {
         if (l.corner <= 0f) return 0f to 0f
-        val wpx = l.w * canvasW
-        val hpx = l.h * canvasH
+        val wpx = l.w * cw()
+        val hpx = l.h * ch()
         if (wpx <= 0f || hpx <= 0f) return 0f to 0f
         val r = l.corner * min(wpx, hpx)
         return r / wpx to r / hpx
@@ -680,7 +706,7 @@ class Engine(private val ctx: Context) {
         var sx = 1f
         var sy = 1f
         if (l.fill && cw > 0 && ch > 0 && l.w > 0 && l.h > 0) {
-            val ra = (l.w * canvasW) / (l.h * canvasH)
+            val ra = (l.w * cw()) / (l.h * ch())
             val ca = cw / ch
             if (ca > ra) sx = ra / ca else sy = ca / ra
         }
@@ -715,18 +741,55 @@ class Engine(private val ctx: Context) {
     //  - gravação: HEVC (H.265) quando o aparelho tem, taxa variável e resolução maior,
     //    para texto nítido com arquivo pequeno.
 
-    private class VOut(val enc: VideoEncoder, val w: Int, val h: Int, val label: String) {
+    internal class VOut(val enc: VideoEncoder, val w: Int, val h: Int, val label: String) {
         @Volatile var surface: EGLSurface = EGL14.EGL_NO_SURFACE
     }
 
-    @Volatile private var streamOut: VOut? = null
-    @Volatile private var recOut: VOut? = null
-    @Volatile var recFormat: MediaFormat? = null
-    val recLabel get() = recOut?.label ?: ""
-
-    fun requestKeyFrame() {
-        streamOut?.enc?.requestKeyFrame()
+    /**
+     * Uma "linha de saída" por formato: horizontal (16:9) e vertical (9:16).
+     * Cada uma tem sua live, sua gravação (arquivo próprio) e sua transmissão na rede (IP próprio).
+     * O áudio é um só, compartilhado.
+     */
+    inner class Chain(val v: Boolean) {
+        val tag = if (v) 1 else 0
+        val name get() = if (v) "Vertical" else "Horizontal"
+        val w get() = if (v) canvasH else canvasW
+        val h get() = if (v) canvasW else canvasH
+        @Volatile internal var streamOut: VOut? = null
+        @Volatile internal var recOut: VOut? = null
+        @Volatile internal var lanOut: VOut? = null
+        @Volatile var rtmp: RtmpOutput? = null; internal set
+        @Volatile var recorder: Mp4Output? = null; internal set
+        @Volatile var lan: LanShare? = null; internal set
+        @Volatile var videoFormat: MediaFormat? = null
+        @Volatile var recFormat: MediaFormat? = null
+        @Volatile internal var recBudget: RecBudget? = null
+        val recLabel get() = recOut?.label ?: ""
+        val recBytes get() = recBudget?.totalBytes ?: 0L
+        val busy get() = streamOut != null || recOut != null || lanOut != null
+        fun requestKeyFrame() { streamOut?.enc?.requestKeyFrame() }
+        val lanUrl: String? get() {
+            val s = lan ?: return null
+            val ip = LanShare.localIp() ?: return null
+            return if (s.port == 80) "http://$ip" else "http://$ip:${s.port}"
+        }
     }
+
+    val chH = Chain(false)
+    val chV = Chain(true)
+    fun chain(v: Boolean) = if (v) chV else chH
+    private val chains get() = arrayOf(chH, chV)
+
+    /** Formatos ligados no estúdio: "h", "v" ou "hv". */
+    @Volatile var formats = "h"
+    /** Formato que está sendo editado na prévia (com alças). */
+    @Volatile var editV = false
+
+    // Atalhos "algum dos formatos" (para botões e status)
+    val rtmp: RtmpOutput? get() = chH.rtmp ?: chV.rtmp
+    val recorder: Mp4Output? get() = chH.recorder ?: chV.recorder
+    val lan: LanShare? get() = chH.lan ?: chV.lan
+    val lanUrl: String? get() = chH.lanUrl ?: chV.lanUrl
 
     private fun ensureAudio() {
         if (audioEnc != null) return
@@ -736,7 +799,7 @@ class Engine(private val ctx: Context) {
     }
 
     private fun releaseAudioIfIdle() {
-        if (streamOut != null || recOut != null) return
+        if (chains.any { it.streamOut != null || it.recOut != null }) return
         audio.encoder = null
         audioEnc?.release()
         audioEnc = null
@@ -767,9 +830,11 @@ class Engine(private val ctx: Context) {
     }
 
     private fun dispatch(s: Sample) {
-        if (recorder != null) {
-            val b = recBudget
-            if (b != null && (!s.video || s.rec)) b.onSample(s.data.size, s.ptsUs)
+        if (s.video) {
+            if (s.rec) chain(s.ch == 1).recBudget?.onSample(s.data.size, s.ptsUs)
+        } else {
+            chH.recBudget?.onSample(s.data.size, s.ptsUs)
+            chV.recBudget?.onSample(s.data.size, s.ptsUs)
         }
         for (k in sinks) {
             try { k.onSample(s) } catch (e: Exception) { Log.e(TAG, "sink", e) }
@@ -789,7 +854,7 @@ class Engine(private val ctx: Context) {
      * Controle de orçamento: tela parada gasta quase nada e a "sobra" fica guardada para
      * os momentos de movimento; se passar do orçamento, a taxa baixa até voltar à meta.
      */
-    private inner class RecBudget(private val enc: VideoEncoder, private val bytesPerSec: Double) {
+    internal inner class RecBudget(private val enc: VideoEncoder, private val bytesPerSec: Double) {
         private val videoBps = ((bytesPerSec - 12_000.0) * 8).coerceAtLeast(300_000.0) // desconta o áudio (96 kbps)
         private var startUs = -1L
         private var lastCheckUs = 0L
@@ -810,37 +875,37 @@ class Engine(private val ctx: Context) {
         }
     }
 
-    @Volatile private var recBudget: RecBudget? = null
     /** Avisado ao começar (true) e terminar (false) a gravação, com o nome do arquivo. */
     @Volatile var onRecState: ((Boolean, String) -> Unit)? = null
-    val recBytes get() = recBudget?.totalBytes ?: 0L
 
     /** Codificador da gravação: HEVC de hardware se houver, senão H.264 (perfil High). */
-    private fun createRecEncoder(): VOut {
+    private fun createRecEncoder(c: Chain): VOut {
         val budget = recBudgetBytesPerSec()
         val startBps = ((budget - 12_000.0) * 8).toInt().coerceAtLeast(300_000)
         val wanted = Prefs.recRes(ctx)
         for (h in listOf(wanted, 1080, 720).filter { it <= wanted }.distinct()) {
-            val w = h * 16 / 9
-            val hevc = VideoEncoder.hardwareEncoder(VideoEncoder.HEVC, w, h)
+            val long = h * 16 / 9
+            val ew = if (c.v) h else long
+            val eh = if (c.v) long else h
+            val hevc = VideoEncoder.hardwareEncoder(VideoEncoder.HEVC, ew, eh)
             if (hevc != null) {
                 try {
-                    val enc = VideoEncoder(w, h, startBps, FPS, 6,
-                        onFormat = { recFormat = it }, onSample = { dispatch(it) },
+                    val enc = VideoEncoder(ew, eh, startBps, FPS, 6,
+                        onFormat = { c.recFormat = it }, onSample = { it.ch = c.tag; dispatch(it) },
                         mime = VideoEncoder.HEVC, cbr = false, codecName = hevc, rec = true)
-                    recBudget = RecBudget(enc, budget)
-                    return VOut(enc, w, h, "HEVC ${h}p")
+                    c.recBudget = RecBudget(enc, budget)
+                    return VOut(enc, ew, eh, "HEVC ${h}p")
                 } catch (e: Exception) {
                     Log.e(TAG, "hevc", e)
                 }
             }
-            val avc = VideoEncoder.hardwareEncoder(VideoEncoder.MIME, w, h) ?: if (h <= 1080) null else continue
+            val avc = VideoEncoder.hardwareEncoder(VideoEncoder.MIME, ew, eh) ?: if (h <= 1080) null else continue
             try {
-                val enc = VideoEncoder(w, h, startBps, FPS, 6,
-                    onFormat = { recFormat = it }, onSample = { dispatch(it) },
+                val enc = VideoEncoder(ew, eh, startBps, FPS, 6,
+                    onFormat = { c.recFormat = it }, onSample = { it.ch = c.tag; dispatch(it) },
                     mime = VideoEncoder.MIME, cbr = false, codecName = avc, rec = true)
-                recBudget = RecBudget(enc, budget)
-                return VOut(enc, w, h, "H.264 ${h}p")
+                c.recBudget = RecBudget(enc, budget)
+                return VOut(enc, ew, eh, "H.264 ${h}p")
             } catch (e: Exception) {
                 Log.e(TAG, "avc", e)
             }
@@ -851,30 +916,21 @@ class Engine(private val ctx: Context) {
     // ---------- Transmitir para a rede (outros aparelhos no mesmo Wi-Fi) ----------
     // Só a imagem da cena (sem som e sem legendas), H.264 com a mesma qualidade da câmera do celular.
 
-    @Volatile private var lanOut: VOut? = null
-    @Volatile var lan: LanShare? = null
-        private set
-
-    val lanUrl: String? get() {
-        val s = lan ?: return null
-        val ip = LanShare.localIp() ?: return null
-        return if (s.port == 80) "http://$ip" else "http://$ip:${s.port}"
-    }
-
-    /** Liga o compartilhamento. Devolve false se não conseguiu abrir a porta. */
+    /** Liga o compartilhamento de um formato. Devolve false se não conseguiu. */
     @Synchronized
-    fun startLan(): Boolean {
-        if (lan != null) return true
-        val share = LanShare(ctx) { lanOut?.enc?.requestKeyFrame() }
+    fun startLan(v: Boolean = false): Boolean {
+        val c = chain(v)
+        if (c.lan != null) return true
+        val share = LanShare(ctx) { c.lanOut?.enc?.requestKeyFrame() }
         if (!share.start()) return false
         return try {
             val bps = if (canvasH >= 1080) 9_000_000 else 5_000_000
-            val enc = VideoEncoder(canvasW, canvasH, bps, FPS, 1,
+            val enc = VideoEncoder(c.w, c.h, bps, FPS, 1,
                 onFormat = { share.onFormat(it) }, onSample = { share.onVideo(it) }, cbr = false)
-            val out = VOut(enc, canvasW, canvasH, "H.264 ${canvasH}p")
+            val out = VOut(enc, c.w, c.h, "H.264 ${canvasH}p")
             attach(out)
-            lanOut = out
-            lan = share
+            c.lanOut = out
+            c.lan = share
             true
         } catch (e: Exception) {
             Log.e(TAG, "lan", e)
@@ -883,52 +939,61 @@ class Engine(private val ctx: Context) {
         }
     }
 
+    /** v = null: para os dois formatos. */
     @Synchronized
-    fun stopLan() {
-        val s = lan ?: return
-        lan = null
-        s.stop()
-        lanOut?.let { lanOut = null; detach(it) }
+    fun stopLan(v: Boolean? = null) {
+        for (c in chains) {
+            if (v != null && c.v != v) continue
+            val s = c.lan ?: continue
+            c.lan = null
+            s.stop()
+            c.lanOut?.let { c.lanOut = null; detach(it) }
+        }
     }
 
     @Synchronized
-    fun startStream(server: String, key: String) {
-        if (rtmp != null) return
+    fun startStream(server: String, key: String, v: Boolean = false) {
+        val c = chain(v)
+        if (c.rtmp != null) return
         ensureAudio()
         val kbps = Prefs.bitrateKbps(ctx)
-        val enc = VideoEncoder(canvasW, canvasH, kbps * 1000, FPS, 2,
-            onFormat = { videoFormat = it }, onSample = { dispatch(it) })
-        val out = VOut(enc, canvasW, canvasH, "H.264 ${canvasH}p")
+        val enc = VideoEncoder(c.w, c.h, kbps * 1000, FPS, 2,
+            onFormat = { c.videoFormat = it }, onSample = { it.ch = c.tag; dispatch(it) })
+        val out = VOut(enc, c.w, c.h, "H.264 ${canvasH}p")
         attach(out)
-        streamOut = out
-        val r = RtmpOutput(this, server, key, kbps)
-        rtmp = r
+        c.streamOut = out
+        val r = RtmpOutput(this, c, server, key, kbps)
+        c.rtmp = r
         sinks.add(r)
         r.start()
     }
 
     @Synchronized
-    fun stopStream() {
-        val r = rtmp ?: return
-        rtmp = null
-        sinks.remove(r)
-        r.stop()
-        streamOut?.let { streamOut = null; detach(it) }
-        videoFormat = null
+    fun stopStream(v: Boolean? = null) {
+        for (c in chains) {
+            if (v != null && c.v != v) continue
+            val r = c.rtmp ?: continue
+            c.rtmp = null
+            sinks.remove(r)
+            r.stop()
+            c.streamOut?.let { c.streamOut = null; detach(it) }
+            c.videoFormat = null
+        }
         releaseAudioIfIdle()
     }
 
     @Synchronized
-    fun startRecording(): Boolean {
-        if (recorder != null) return true
+    fun startRecording(v: Boolean = false, suffix: String = ""): Boolean {
+        val c = chain(v)
+        if (c.recorder != null) return true
         return try {
-            val m = Mp4Output(ctx, this)
+            val m = Mp4Output(ctx, this, c, suffix)
             m.open()
             ensureAudio()
-            val out = createRecEncoder()
+            val out = createRecEncoder(c)
             attach(out)
-            recOut = out
-            recorder = m
+            c.recOut = out
+            c.recorder = m
             sinks.add(m)
             try { onRecState?.invoke(true, m.fileName) } catch (_: Exception) {}
             true
@@ -940,34 +1005,41 @@ class Engine(private val ctx: Context) {
     }
 
     @Synchronized
-    fun stopRecording() {
-        val m = recorder ?: return
-        recorder = null
-        sinks.remove(m)
-        recOut?.let { recOut = null; detach(it) }
-        recBudget = null
-        recFormat = null
-        m.close()
-        try { onRecState?.invoke(false, m.fileName) } catch (_: Exception) {}
+    fun stopRecording(v: Boolean? = null) {
+        for (c in chains) {
+            if (v != null && c.v != v) continue
+            val m = c.recorder ?: continue
+            c.recorder = null
+            sinks.remove(m)
+            c.recOut?.let { c.recOut = null; detach(it) }
+            c.recBudget = null
+            c.recFormat = null
+            m.close()
+            try { onRecState?.invoke(false, m.fileName) } catch (_: Exception) {}
+        }
         releaseAudioIfIdle()
     }
 
     fun statusText(): String? {
         val parts = mutableListOf<String>()
-        rtmp?.let { parts += "●  " + it.statusText() }
-        recorder?.let { parts += "●  " + it.statusText() }
-        lan?.let { l ->
-            val n = l.viewers
-            parts += "●  Na rede  " + (lanUrl?.removePrefix("http://") ?: "sem Wi-Fi") + "  ·  " +
-                (if (n == 1) "1 aparelho" else "$n aparelhos")
+        val both = chains.count { it.busy } > 1
+        for (c in chains) {
+            val tag = if (both) (if (c.v) "▯ " else "▭ ") else ""
+            c.rtmp?.let { parts += "●  $tag" + it.statusText() }
+            c.recorder?.let { parts += "●  $tag" + it.statusText() }
+            c.lan?.let { l ->
+                val n = l.viewers
+                parts += "●  ${tag}Na rede  " + (c.lanUrl?.removePrefix("http://") ?: "sem Wi-Fi") + "  ·  " +
+                    (if (n == 1) "1 aparelho" else "$n aparelhos")
+            }
         }
         return if (parts.isEmpty()) null else parts.joinToString("     ")
     }
 
     fun release() {
-        stopLan()
-        stopStream()
-        stopRecording()
+        stopLan(null)
+        stopStream(null)
+        stopRecording(null)
         audio.release()
         running = false
         val latch = CountDownLatch(1)
@@ -1016,6 +1088,33 @@ void main() {
         const val MAIN = "main"
         const val FLOAT = "float"
 
+        private const val GAP = 0.05f
+
+        /** Proporção (largura/altura) da prévia para os formatos ligados. */
+        fun previewAspect(formats: String) = when (formats) {
+            "v" -> 9f / 16f
+            "hv" -> 16f / 9f + GAP + 9f / 16f
+            else -> 16f / 9f
+        }
+
+        /** Onde cada formato aparece dentro da prévia (coordenadas da tela, origem no alto à esquerda). */
+        fun previewRegions(pw: Int, ph: Int, formats: String): List<PreviewRegion> {
+            val a = previewAspect(formats)
+            var hgt = ph.toFloat()
+            if (hgt * a > pw) hgt = pw / a
+            val x0 = (pw - hgt * a) / 2f
+            val y0 = ((ph - hgt) / 2f).toInt()
+            val hh = hgt.toInt()
+            return when (formats) {
+                "v" -> listOf(PreviewRegion(x0.toInt(), y0, (hgt * 9f / 16f).toInt(), hh, true))
+                "hv" -> listOf(
+                    PreviewRegion(x0.toInt(), y0, (hgt * 16f / 9f).toInt(), hh, false),
+                    PreviewRegion((x0 + hgt * (16f / 9f + GAP)).toInt(), y0, (hgt * 9f / 16f).toInt(), hh, true),
+                )
+                else -> listOf(PreviewRegion(x0.toInt(), y0, (hgt * 16f / 9f).toInt(), hh, false))
+            }
+        }
+
         /** Posições das 8 alças: TL, T, TR, R, BR, B, BL, L. */
         fun handlePoints(l: Layer): List<Pair<Float, Float>> {
             val x0 = l.x; val y0 = l.y; val x1 = l.x + l.w; val y1 = l.y + l.h
@@ -1025,3 +1124,6 @@ void main() {
         private const val TAG = "Engine"
     }
 }
+
+/** Área de um formato dentro da prévia (coordenadas da tela). */
+class PreviewRegion(val x: Int, val y: Int, val w: Int, val h: Int, val vertical: Boolean)

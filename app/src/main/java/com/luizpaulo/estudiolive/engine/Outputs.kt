@@ -22,6 +22,7 @@ import kotlin.concurrent.thread
 
 class RtmpOutput(
     private val engine: Engine,
+    private val chain: Engine.Chain,
     private val server: String,
     private val key: String,
     private val kbpsTarget: Int,
@@ -60,7 +61,7 @@ class RtmpOutput(
                 if (attempt == 0 || liveSince == 0L) liveSince = SystemClock.elapsedRealtime()
                 live = true
                 attempt = 0
-                engine.requestKeyFrame()
+                chain.requestKeyFrame()
                 while (running) {
                     c.checkError()
                     val p = queue.poll(300, TimeUnit.MILLISECONDS) ?: continue
@@ -80,13 +81,13 @@ class RtmpOutput(
 
     override fun onSample(s: Sample) {
         if (!live) return
-        if (s.video && s.rec) return
+        if (s.video && (s.rec || s.ch != chain.tag)) return
         synchronized(this) {
             if (!headers) {
                 if (!s.video || !s.key) return
-                val vf = engine.videoFormat ?: return
+                val vf = chain.videoFormat ?: return
                 val af = engine.audioFormat ?: return
-                queue.add(Pkt(18, 0, Flv.metadata(engine.canvasW, engine.canvasH, kbpsTarget)))
+                queue.add(Pkt(18, 0, Flv.metadata(chain.w, chain.h, kbpsTarget)))
                 queue.add(Pkt(9, 0, Flv.avcSequenceHeader(vf)))
                 queue.add(Pkt(8, 0, Flv.aacSequenceHeader(af)))
                 headers = true
@@ -102,7 +103,7 @@ class RtmpOutput(
                 // Rede lenta: descarta vídeo atrasado e recomeça no próximo quadro-chave.
                 queue.removeIf { it.type == 9 && it.ts > 0 }
                 waitKey = true
-                engine.requestKeyFrame()
+                chain.requestKeyFrame()
                 if (s.video) return
             }
             val ts = (s.ptsUs - baseUs) / 1000
@@ -129,7 +130,7 @@ class RtmpOutput(
     }
 }
 
-class Mp4Output(private val ctx: Context, private val engine: Engine) : MediaSink {
+class Mp4Output(private val ctx: Context, private val engine: Engine, private val chain: Engine.Chain, private val suffix: String = "") : MediaSink {
     private var muxer: MediaMuxer? = null
     private var pfd: ParcelFileDescriptor? = null
     private var uri: Uri? = null
@@ -143,7 +144,7 @@ class Mp4Output(private val ctx: Context, private val engine: Engine) : MediaSin
         private set
 
     fun open() {
-        val name = "EstudioLive_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
+        val name = "EstudioLive_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + suffix + ".mp4"
         fileName = name
         if (Build.VERSION.SDK_INT >= 29) {
             val v = ContentValues().apply {
@@ -165,11 +166,11 @@ class Mp4Output(private val ctx: Context, private val engine: Engine) : MediaSin
     @Synchronized
     override fun onSample(s: Sample) {
         if (stopped) return
-        if (s.video && !s.rec) return
+        if (s.video && (!s.rec || s.ch != chain.tag)) return
         val m = muxer ?: return
         if (!started) {
             if (!s.video || !s.key) return
-            val vf = engine.recFormat ?: return
+            val vf = chain.recFormat ?: return
             val af = engine.audioFormat ?: return
             vTrack = m.addTrack(vf)
             aTrack = m.addTrack(af)
@@ -186,7 +187,7 @@ class Mp4Output(private val ctx: Context, private val engine: Engine) : MediaSin
         }
     }
 
-    fun statusText() = "REC  ${formatTime(SystemClock.elapsedRealtime() - since)}  ·  ${engine.recLabel}  ·  ${engine.recBytes / 1_000_000} MB"
+    fun statusText() = "REC  ${formatTime(SystemClock.elapsedRealtime() - since)}  ·  ${chain.recLabel}  ·  ${chain.recBytes / 1_000_000} MB"
 
     @Synchronized
     fun close() {

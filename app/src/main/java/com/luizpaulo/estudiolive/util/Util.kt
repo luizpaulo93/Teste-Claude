@@ -37,6 +37,18 @@ object Prefs {
     fun setYtConnected(c: Context, v: Boolean) = p(c).edit().putBoolean("ytconn", v).apply()
     fun ytChannel(c: Context) = p(c).getString("ytchan", "")!!
     fun setYtChannel(c: Context, v: String) = p(c).edit().putString("ytchan", v).apply()
+    /** Formatos do estúdio: "h" (horizontal), "v" (vertical) ou "hv" (os dois). */
+    fun formats(c: Context) = p(c).getString("formats", "h")!!
+    fun setFormats(c: Context, v: String) = p(c).edit().putString("formats", v).apply()
+    /** Última escolha de saída quando os dois formatos estão ligados: "h", "v" ou "hv". */
+    fun targets(c: Context) = p(c).getString("targets", "hv")!!
+    fun setTargets(c: Context, v: String) = p(c).edit().putString("targets", v).apply()
+    /** Live vertical (Instagram ou outro servidor RTMP/RTMPS). */
+    fun igServer(c: Context) = p(c).getString("igServer", "rtmps://live-upload.instagram.com:443/rtmp/")!!
+    fun setIgServer(c: Context, v: String) = p(c).edit().putString("igServer", v).apply()
+    fun igKey(c: Context) = p(c).getString("igKey", "")!!
+    fun setIgKey(c: Context, v: String) = p(c).edit().putString("igKey", v).apply()
+
     fun useManualKey(c: Context) = p(c).getBoolean("manualkey", false)
     fun setUseManualKey(c: Context, v: Boolean) = p(c).edit().putBoolean("manualkey", v).apply()
     fun ytTitle(c: Context) = p(c).getString("yttitle", "")!!
@@ -178,14 +190,18 @@ object ImageLoader {
 
 /** Mantém a proporção 16:9 dentro do espaço disponível. */
 class AspectFrameLayout @JvmOverloads constructor(c: Context, a: AttributeSet? = null) : FrameLayout(c, a) {
+    /** Largura/altura. */
+    var ratio = 16f / 9f
+        set(v) { if (field != v) { field = v; requestLayout() } }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
         val h = MeasureSpec.getSize(heightMeasureSpec)
         var tw = w
-        var th = w * 9 / 16
+        var th = (w / ratio).toInt()
         if (MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED && th > h) {
             th = h
-            tw = h * 16 / 9
+            tw = (h * ratio).toInt()
         }
         super.onMeasure(
             MeasureSpec.makeMeasureSpec(tw, MeasureSpec.EXACTLY),

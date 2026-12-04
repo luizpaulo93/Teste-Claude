@@ -22,6 +22,19 @@ object StudioControl {
 
     private fun engine() = StudioService.instance?.engine
 
+    fun targetsOf(t: String): List<Boolean> = when (t) {
+        "h" -> listOf(false)
+        "v" -> listOf(true)
+        else -> listOf(false, true)
+    }
+
+    /** Formatos de saída para os botões do popup: segue os formatos ligados e a última escolha. */
+    fun targets(ctx: Context): List<Boolean> = when (Prefs.formats(ctx)) {
+        "v" -> listOf(true)
+        "hv" -> targetsOf(Prefs.targets(ctx))
+        else -> listOf(false)
+    }
+
     fun hasScreen() = Studio.allLayers().any { it.type == SourceType.SCREEN }
 
     /** Android 14+: deixa escolher "Um app" ou "Tela inteira". */
@@ -62,6 +75,8 @@ object StudioControl {
             return
         }
         if (action == REC) { launch(ctx, REC, "", ""); return }
+        // Só vertical: vai direto para o Instagram (chave salva), sem criar live no YouTube.
+        if (!targets(ctx).contains(false)) { launch(ctx, LIVE, "", ""); return }
 
         // Live pela conta conectada (com o título/visibilidade/capa da última live)
         if (!Prefs.useManualKey(ctx) && Prefs.ytConnected(ctx)) {
@@ -102,12 +117,23 @@ object StudioControl {
 
     fun start(ctx: Context, action: String, server: String = "", key: String = "") {
         val e = engine() ?: return
+        val ts = targets(ctx)
         if (action == LAN) {
-            if (!e.startLan()) Toast.makeText(ctx, "Não foi possível transmitir na rede.", Toast.LENGTH_SHORT).show()
+            var ok = true
+            for (v in ts) ok = e.startLan(v) && ok
+            if (!ok) Toast.makeText(ctx, "Não foi possível transmitir na rede.", Toast.LENGTH_SHORT).show()
         } else if (action == REC) {
-            if (!e.startRecording()) Toast.makeText(ctx, "Não foi possível gravar.", Toast.LENGTH_SHORT).show()
+            val both = ts.size > 1
+            var ok = true
+            for (v in ts) ok = e.startRecording(v, if (both) (if (v) "_vertical" else "_horizontal") else "") && ok
+            if (!ok) Toast.makeText(ctx, "Não foi possível gravar.", Toast.LENGTH_SHORT).show()
         } else {
-            e.startStream(server, key)
+            if (false in ts && key.isNotEmpty()) e.startStream(server, key, v = false)
+            if (true in ts) {
+                val k = Prefs.igKey(ctx)
+                if (k.isEmpty()) Toast.makeText(ctx, "Abra o app para colar a chave da live vertical (Instagram).", Toast.LENGTH_LONG).show()
+                else e.startStream(Prefs.igServer(ctx), k, v = true)
+            }
         }
     }
 }

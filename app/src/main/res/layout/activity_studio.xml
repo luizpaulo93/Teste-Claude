@@ -159,6 +159,14 @@
             app:icon="@drawable/ic_full" />
 
         <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnFormat"
+            style="@style/BarIcon"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:contentDescription="Formatos: horizontal, vertical ou os dois"
+            app:icon="@drawable/ic_formats" />
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btnShare"
             style="@style/BarIcon"
             android:layout_width="wrap_content"

@@ -80,6 +80,8 @@ private const val PANEL_AUDIO = 2
 
 class StudioActivity : AppCompatActivity() {
     private lateinit var preview: SurfaceView
+    private lateinit var previewBox: com.luizpaulo.estudiolive.util.AspectFrameLayout
+    private lateinit var btnFormat: MaterialButton
     private lateinit var bar: View
     private lateinit var pill: TextView
     private lateinit var sceneBar: LinearLayout
@@ -138,6 +140,9 @@ class StudioActivity : AppCompatActivity() {
         Studio.init(this)
 
         preview = findViewById(R.id.preview)
+        previewBox = findViewById(R.id.previewBox)
+        btnFormat = findViewById(R.id.btnFormat)
+        btnFormat.setOnClickListener { formatDialog() }
         bar = findViewById(R.id.bar)
         pill = findViewById(R.id.pill)
         sceneBar = findViewById(R.id.sceneBar)
@@ -226,6 +231,7 @@ class StudioActivity : AppCompatActivity() {
         val svc = StudioService.instance
         if (svc == null) { ui.postDelayed({ waitEngine() }, 60); return }
         engine = svc.engine
+        applyFormats(Prefs.formats(this))
         holderSurface?.let { engine?.setPreview(it.surface, surfW, surfH) }
         refresh()
     }
@@ -391,15 +397,17 @@ class StudioActivity : AppCompatActivity() {
             gestures.onTouchEvent(e)
             if (clean) return@setOnTouchListener true
             scale.onTouchEvent(e)
-            val nx = e.x / v.width
-            val ny = e.y / v.height
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) pickRegion(v, e.x, e.y)
+            val rg = touchRegion
+            val nx = if (rg != null && rg.w > 0) (e.x - rg.x) / rg.w else e.x / v.width
+            val ny = if (rg != null && rg.h > 0) (e.y - rg.y) / rg.h else e.y / v.height
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     engine?.interacting = true
                     scaling = false; moved = false
                     downX = nx; downY = ny; lastX = nx; lastY = ny
                     val sel = Studio.selected()
-                    handle = if (sel != null && sel.visible) hitHandle(sel, nx, ny, v.width, v.height) else -1
+                    handle = if (sel != null && sel.visible) hitHandle(sel, nx, ny, rg?.w ?: v.width, rg?.h ?: v.height) else -1
                     if (handle >= 0) {
                         startLayer = sel
                         dragId = sel!!.id
@@ -521,10 +529,11 @@ class StudioActivity : AppCompatActivity() {
     /** Ajusta a camada à proporção original da imagem (mantém a largura). */
     private fun fitAspect(l: Layer) {
         val a = engine?.contentAspect(l) ?: run { toast("Aguardando imagem da fonte…"); return }
+        val ratio = if (Studio.editV) 9f / 16f else 16f / 9f // largura/altura da tela em edição
         Studio.updateLayer(l.id) {
             var w = it.w
-            var h = w * 16f / (9f * a)
-            if (h > 1f) { h = 1f; w = h * 9f * a / 16f }
+            var h = w * ratio / a
+            if (h > 1f) { h = 1f; w = a / ratio }
             it.copy(w = w, h = h)
         }
     }
@@ -700,7 +709,7 @@ class StudioActivity : AppCompatActivity() {
 
         timerViews.clear()
         lastSourcesSig = sourcesSig()
-        val layers = Studio.current().layers.asReversed()
+        val layers = Studio.viewLayers().asReversed()
         if (layers.isEmpty()) {
             body.addView(TextView(this).apply {
                 text = "Nenhuma fonte nesta cena."
@@ -888,38 +897,53 @@ class StudioActivity : AppCompatActivity() {
             toast("Conecte o tablet a uma rede Wi-Fi (ou ligue o roteador do tablet)")
             return
         }
-        val go = {
-            if (engine?.startLan() == true) shareDialog() else toast("Não foi possível iniciar a transmissão na rede")
+        chooseTargets("Transmitir na rede") { ts ->
+            val go = {
+                var ok = true
+                for (v in ts) ok = (engine?.startLan(v) == true) && ok
+                if (engine?.lan != null) shareDialog() else toast("Não foi possível iniciar a transmissão na rede")
+            }
+            // Como na gravação: se a cena tem a tela do tablet, escolhe primeiro o app (ou a tela inteira).
+            if (StudioControl.hasScreen() && e.projection == null) requestProjection(go, { go() }) else go()
         }
-        // Como na gravação: se a cena tem a tela do tablet, escolhe primeiro o app (ou a tela inteira).
-        if (StudioControl.hasScreen() && e.projection == null) requestProjection(go, { go() }) else go()
     }
 
     /** IP + QR code para os outros aparelhos, troca de cena e botão de finalizar. */
     private fun shareDialog() {
         val e = engine ?: return
-        val url = e.lanUrl ?: "Sem Wi-Fi"
         val box = vbox().apply { gravity = Gravity.CENTER_HORIZONTAL }
         box.addView(TextView(this).apply {
             text = "No outro aparelho, conectado ao mesmo Wi-Fi, abra o navegador e digite o endereço ou leia o QR code:"
             setTextColor(Color.parseColor("#B8BBC4")); textSize = 14f
             setPadding(0, dp(4), 0, dp(10))
         })
-        box.addView(TextView(this).apply {
-            text = url.removePrefix("http://")
-            setTextColor(Color.WHITE); textSize = 26f
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setTextIsSelectable(true)
-        })
-        if (url.startsWith("http")) {
-            box.addView(ImageView(this).apply {
-                setImageBitmap(com.luizpaulo.estudiolive.net.LanShare.qr(url, 512))
-                background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.WHITE) }
-                setPadding(dp(8), dp(8), dp(8), dp(8))
-                clipToOutline = true
-            }, LinearLayout.LayoutParams(dp(220), dp(220)).apply { topMargin = dp(10); bottomMargin = dp(8) })
+        val active = listOf(e.chH, e.chV).filter { it.lan != null }
+        val qrRow = LinearLayout(this).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        for (c in active) {
+            val url = c.lanUrl ?: "Sem Wi-Fi"
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(8), 0, dp(8), 0) }
+            if (active.size > 1) col.addView(TextView(this).apply {
+                text = if (c.v) "▯ Vertical" else "▭ Horizontal"
+                setTextColor(Color.parseColor("#B8BBC4")); textSize = 13f; gravity = Gravity.CENTER
+            })
+            col.addView(TextView(this).apply {
+                text = url.removePrefix("http://")
+                setTextColor(Color.WHITE); textSize = if (active.size > 1) 20f else 26f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextIsSelectable(true)
+            })
+            if (url.startsWith("http")) {
+                val sz = if (active.size > 1) 180 else 220
+                col.addView(ImageView(this).apply {
+                    setImageBitmap(com.luizpaulo.estudiolive.net.LanShare.qr(url, 512))
+                    background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.WHITE) }
+                    setPadding(dp(8), dp(8), dp(8), dp(8))
+                }, LinearLayout.LayoutParams(dp(sz), dp(sz)).apply { topMargin = dp(8); bottomMargin = dp(8) })
+            }
+            qrRow.addView(col)
         }
+        box.addView(qrRow)
         val viewers = TextView(this).apply { setTextColor(Color.parseColor("#9A9DA6")); textSize = 13f; gravity = Gravity.CENTER }
         box.addView(viewers)
         box.addView(TextView(this).apply {
@@ -951,7 +975,7 @@ class StudioActivity : AppCompatActivity() {
         shareRefresh = {
             val l = engine?.lan
             if (l == null) { if (d.isShowing) d.dismiss() } else {
-                val n = l.viewers
+                val n = (engine?.chH?.lan?.viewers ?: 0) + (engine?.chV?.lan?.viewers ?: 0)
                 viewers.text = if (n == 0) "Aguardando aparelhos…" else if (n == 1) "1 aparelho assistindo" else "$n aparelhos assistindo"
                 if (lastIdx != Studio.currentIndex) fillScenes()
             }
@@ -1904,6 +1928,7 @@ class StudioActivity : AppCompatActivity() {
                         e.startStream(server, key)
                         poll.run()
                         toast("Ao vivo! A live aparece no YouTube em alguns segundos.")
+                        runAfterHorizontal()
                     }
                 },
                 onError = { msg -> progress.dismiss(); longToast(msg) })
@@ -1911,6 +1936,100 @@ class StudioActivity : AppCompatActivity() {
     }
 
     // ---------- Transmitir e gravar ----------
+
+    // ---------- Dois formatos ----------
+
+    private var touchRegion: com.luizpaulo.estudiolive.engine.PreviewRegion? = null
+
+    /** Qual formato foi tocado na prévia (com os dois lado a lado, passa a editar esse). */
+    private fun pickRegion(v: View, x: Float, y: Float) {
+        val f = engine?.formats ?: "h"
+        val rs = Engine.previewRegions(v.width, v.height, f)
+        val r = rs.minByOrNull {
+            val dx = maxOf(it.x - x, 0f, x - (it.x + it.w)); val dy = maxOf(it.y - y, 0f, y - (it.y + it.h))
+            dx * dx + dy * dy
+        }
+        touchRegion = r
+        if (f == "hv" && r != null && r.vertical != Studio.editV) {
+            cropMode = false
+            Studio.editV = r.vertical
+            fillSources()
+        }
+    }
+
+    private fun applyFormats(f: String) {
+        Prefs.setFormats(this, f)
+        engine?.formats = f
+        previewBox.ratio = Engine.previewAspect(f)
+        when (f) {
+            "v" -> Studio.editV = true
+            "h" -> Studio.editV = false
+        }
+        btnFormat.setIconResource(R.drawable.ic_formats)
+        fillSources()
+    }
+
+    /** Só horizontal, só vertical ou os dois lado a lado (as cenas e elementos são os mesmos). */
+    private fun formatDialog() {
+        val opts = listOf("h" to "▭  Só horizontal (16:9)", "v" to "▯  Só vertical (9:16)", "hv" to "▭▯  Os dois, lado a lado")
+        val cur = opts.indexOfFirst { it.first == (engine?.formats ?: Prefs.formats(this)) }.coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this).setTitle("Formatos do estúdio")
+            .setSingleChoiceItems(opts.map { it.second }.toTypedArray(), cur) { d, i -> applyFormats(opts[i].first); d.dismiss() }
+            .setNegativeButton("Fechar", null)
+            .show()
+    }
+
+    /** Com os dois formatos ligados, pergunta qual usar (cada um sai com seu próprio arquivo/IP/live). */
+    private fun chooseTargets(title: String, then: (List<Boolean>) -> Unit) {
+        when (engine?.formats ?: "h") {
+            "v" -> then(listOf(true))
+            "hv" -> {
+                val opts = listOf("hv" to "▭▯  Os dois", "h" to "▭  Só horizontal", "v" to "▯  Só vertical")
+                MaterialAlertDialogBuilder(this).setTitle(title)
+                    .setItems(opts.map { it.second }.toTypedArray()) { _, i ->
+                        val t = opts[i].first
+                        Prefs.setTargets(this, t)
+                        then(StudioControl.targetsOf(t))
+                    }
+                    .setNegativeButton("Cancelar", null)
+                    .show()
+            }
+            else -> then(listOf(false))
+        }
+    }
+
+    private fun runAfterHorizontal() {
+        val a = afterHorizontalLive
+        afterHorizontalLive = null
+        a?.invoke()
+    }
+
+    /** Live vertical: URL e chave do Instagram (ou de outro serviço). A chave do Instagram muda a cada live. */
+    private fun instagramDialog(then: (String, String) -> Unit) {
+        val box = vbox()
+        box.addView(TextView(this).apply {
+            text = "No computador, entre em instagram.com → Criar (+) → Vídeo ao vivo → escolha título e público → copie a URL e a chave aqui.\n" +
+                "Depois que a transmissão começar, toque em \"Transmitir ao vivo\" no Instagram.\n" +
+                "A chave muda a cada live. Precisa de conta profissional."
+            setTextColor(Color.parseColor("#B8BBC4")); textSize = 13f
+            setPadding(0, 0, 0, dp(8))
+        })
+        val server = android.widget.EditText(this).apply { setText(Prefs.igServer(this@StudioActivity)); hint = "URL do servidor (rtmps://…)"; isSingleLine = true }
+        val key = android.widget.EditText(this).apply { setText(Prefs.igKey(this@StudioActivity)); hint = "Chave de transmissão"; isSingleLine = true }
+        box.addView(label("URL do servidor")); box.addView(server)
+        box.addView(label("Chave")); box.addView(key)
+        MaterialAlertDialogBuilder(this).setTitle("Live vertical (Instagram)")
+            .setView(android.widget.ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Iniciar") { _, _ ->
+                val sv = server.text.toString().trim()
+                val k = key.text.toString().trim()
+                if (sv.isEmpty() || k.isEmpty()) { toast("Cole a URL e a chave do Instagram"); return@setPositiveButton }
+                Prefs.setIgServer(this, sv); Prefs.setIgKey(this, k)
+                then(sv, k)
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
 
     private fun toggleLive() {
         val e = engine ?: return
@@ -1925,9 +2044,21 @@ class StudioActivity : AppCompatActivity() {
                 .setNegativeButton("Continuar", null).show()
             return
         }
+        chooseTargets("Fazer live") { ts ->
+            val goV = { if (true in ts) instagramDialog { server, key -> withProjection { e.startStream(server, key, v = true); poll.run() } } }
+            if (false in ts) startHorizontalLive(goV) else goV()
+        }
+    }
+
+    /** Live do formato horizontal (YouTube). [after] roda depois que ela começar. */
+    private var afterHorizontalLive: (() -> Unit)? = null
+
+    private fun startHorizontalLive(after: () -> Unit) {
+        val e = engine ?: return
+        afterHorizontalLive = after
         when {
             Prefs.useManualKey(this) && Prefs.key(this).isNotEmpty() ->
-                withProjection { e.startStream(Prefs.server(this), Prefs.key(this)); poll.run() }
+                withProjection { e.startStream(Prefs.server(this), Prefs.key(this)); poll.run(); runAfterHorizontal() }
             Prefs.ytConnected(this) && !Prefs.useManualKey(this) -> showGoLive()
             else -> MaterialAlertDialogBuilder(this)
                 .setTitle("Fazer live")
@@ -1947,9 +2078,14 @@ class StudioActivity : AppCompatActivity() {
             toast("Vídeo salvo em Filmes/EstudioLive")
             poll.run()
         } else {
-            withProjection {
-                if (!e.startRecording()) toast("Não foi possível iniciar a gravação.")
-                poll.run()
+            chooseTargets("Gravar") { ts ->
+                withProjection {
+                    val both = ts.size > 1
+                    var ok = true
+                    for (v in ts) ok = e.startRecording(v, if (both) (if (v) "_vertical" else "_horizontal") else "") && ok
+                    if (!ok) toast("Não foi possível iniciar a gravação.")
+                    poll.run()
+                }
             }
         }
     }

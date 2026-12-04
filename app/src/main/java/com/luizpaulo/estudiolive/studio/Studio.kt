@@ -7,6 +7,8 @@ import com.luizpaulo.estudiolive.model.Scene
 import com.luizpaulo.estudiolive.model.SceneStore
 import com.luizpaulo.estudiolive.model.SourceType
 import com.luizpaulo.estudiolive.model.newId
+import com.luizpaulo.estudiolive.model.asV
+import com.luizpaulo.estudiolive.model.withV
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** Estado das cenas (sempre usado na thread principal). */
@@ -78,7 +80,24 @@ object Studio {
     val currentIndex get() = store.current
     fun current(): Scene = store.scenes[store.current]
     fun allLayers(): List<Layer> = store.scenes.flatMap { it.layers }
-    fun selected(): Layer? = current().layers.firstOrNull { it.id == selectedId }
+    /**
+     * Formato em edição: falso = horizontal, verdadeiro = vertical.
+     * Tudo que mexe em posição/tamanho/"aparece" passa a valer só para esse formato;
+     * o resto (texto, cor, corte, chroma…) é o mesmo nos dois.
+     */
+    var editV = false
+        set(v) {
+            if (field == v) return
+            field = v
+            engine?.editV = v
+            listeners.forEach { it() }
+        }
+
+    /** A camada como aparece no formato em edição. */
+    fun view(l: Layer): Layer = if (editV) l.asV() else l
+    fun viewLayers(): List<Layer> = current().layers.map { view(it) }
+
+    fun selected(): Layer? = current().layers.firstOrNull { it.id == selectedId }?.let { view(it) }
 
     fun addListener(l: () -> Unit) = listeners.add(l)
     fun removeListener(l: () -> Unit) = listeners.remove(l)
@@ -135,7 +154,8 @@ object Studio {
     }
 
     fun updateLayer(id: String, save: Boolean = true, notify: Boolean = true, sources: Boolean = false, f: (Layer) -> Layer) {
-        setLayers(current().layers.map { if (it.id == id) f(it) else it })
+        val v = editV
+        setLayers(current().layers.map { if (it.id != id) it else if (v) it.withV(f(it.asV())) else f(it) })
         commit(save, sources, notify)
     }
 
@@ -167,7 +187,7 @@ object Studio {
         commit()
     }
 
-    fun hitTest(x: Float, y: Float): Layer? = current().layers.lastOrNull { it.visible && it.contains(x, y) }
+    fun hitTest(x: Float, y: Float): Layer? = viewLayers().lastOrNull { it.visible && it.contains(x, y) }
 
     fun save() = commit()
 
@@ -180,6 +200,7 @@ object Studio {
     private fun push(sources: Boolean) {
         val e = engine ?: return
         if (!::store.isInitialized) return
+        e.editV = editV
         e.sceneKey = current().id
         e.program = current().layers
         e.selectedId = selectedId
