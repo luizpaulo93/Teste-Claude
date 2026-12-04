@@ -1310,6 +1310,15 @@ class StudioActivity : AppCompatActivity() {
 
     private fun switch(t: String, on: Boolean) = MaterialSwitch(this).apply { text = t; isChecked = on }
 
+    /** Como o elemento fica na tela: 0 = some sozinho após X s · 1 = fica até ocultar · 2 = fixo (sempre na tela). */
+    private val stayModes = listOf("Some sozinho depois do tempo", "Fica até eu ocultar (atalho)", "Fixo — sempre na tela")
+    private fun stayModeOf(l: Layer?): Int = when {
+        l == null -> 0
+        !l.temp -> 2
+        l.duration <= 0f -> 1
+        else -> 0
+    }
+
     private fun dialog(title: String, box: LinearLayout, ok: () -> Unit) {
         MaterialAlertDialogBuilder(this).setTitle(title).setView(android.widget.ScrollView(this).apply { addView(box) })
             .setPositiveButton("OK") { _, _ -> ok() }
@@ -1399,12 +1408,18 @@ class StudioActivity : AppCompatActivity() {
         val color = ColorRef(existing?.color ?: Color.WHITE)
         val accent = ColorRef(existing?.accent ?: Color.parseColor("#FF4D4F"))
         val bg = switch("Fundo escuro", (existing?.bgColor ?: 0xCC111318.toInt()) != 0)
-        val dur = EditText(this).apply { hint = "Tempo na tela (s)"; inputType = InputType.TYPE_CLASS_NUMBER; setText(((existing?.duration ?: 6f).toInt()).toString()) }
+        val dur = EditText(this).apply { hint = "Tempo na tela (s)"; inputType = InputType.TYPE_CLASS_NUMBER; setText(((existing?.duration ?: 6f).toInt().let { if (it <= 0) 6 else it }).toString()) }
+        val stay = spinnerOf(stayModes, stayModeOf(existing))
+        stay.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { dur.isEnabled = pos == 0; dur.alpha = if (pos == 0) 1f else 0.4f }
+            override fun onNothingSelected(p: AdapterView<*>?) {}
+        }
         val anim = spinnerOf(anims.map { it.second }, anims.indexOfFirst { it.first == (existing?.anim ?: "left") })
         val shortcut = EditText(this).apply { hint = "Atalho (ex.: Nome)"; setText(existing?.group ?: "Nome") }
         box.addView(name); box.addView(sub)
         box.addView(label("Fonte")); box.addView(font)
         box.addView(colorButton("Texto", color)); box.addView(colorButton("Destaque", accent)); box.addView(bg)
+        box.addView(label("Na tela")); box.addView(stay)
         box.addView(label("Tempo na tela (segundos)")); box.addView(dur)
         box.addView(label("Animação")); box.addView(anim)
         box.addView(label("Atalho na bolinha")); box.addView(shortcut)
@@ -1413,17 +1428,19 @@ class StudioActivity : AppCompatActivity() {
             if (n.isEmpty()) return@dialog
             val f = Fonts.all[font.selectedItemPosition].key
             val b = if (bg.isChecked) 0xCC111318.toInt() else 0
-            val d = dur.text.toString().toFloatOrNull()?.coerceIn(0f, 600f) ?: 6f
+            val mode = stay.selectedItemPosition
+            val d = if (mode == 1) 0f else (dur.text.toString().toFloatOrNull()?.coerceIn(1f, 600f) ?: 6f)
+            val isTemp = mode != 2
             val a = anims[anim.selectedItemPosition].first
             val g = shortcut.text.toString().trim().ifEmpty { "Nome" }
             if (existing == null) {
                 Studio.addLayer(Layer(type = SourceType.LOWER_THIRD, name = "Nome: $n", text = n, sub = sub.text.toString().trim(), font = f,
                     color = color.value, accent = accent.value, bgColor = b, x = 0.04f, y = 0.74f, w = 0.42f, h = 0.13f,
-                    temp = true, duration = d, anim = a, group = g, fill = false))
+                    temp = isTemp, visible = true, duration = d, anim = a, group = g, fill = false))
             } else {
-                Studio.updateLayer(existing.id) {
+                Studio.updateLinked(existing.id) {
                     it.copy(name = "Nome: $n", text = n, sub = sub.text.toString().trim(), font = f, color = color.value, accent = accent.value,
-                        bgColor = b, duration = d, anim = a, group = g)
+                        bgColor = b, temp = isTemp, visible = if (!isTemp) true else it.visible, duration = d, anim = a, group = g)
                 }
             }
         }
@@ -1542,21 +1559,27 @@ class StudioActivity : AppCompatActivity() {
     /** Transforma qualquer camada em elemento temporário (aparece, fica e some). */
     private fun appearDialog(l: Layer) {
         val box = vbox()
-        val temp = switch("Elemento temporário (aparece pelo atalho e some)", l.temp)
-        val dur = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(l.duration.toInt().toString()) }
+        val stay = spinnerOf(stayModes, stayModeOf(l))
+        val dur = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(l.duration.toInt().let { if (it <= 0) 6 else it }.toString()) }
+        stay.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { dur.isEnabled = pos == 0; dur.alpha = if (pos == 0) 1f else 0.4f }
+            override fun onNothingSelected(p: AdapterView<*>?) {}
+        }
         val anim = spinnerOf(anims.map { it.second }, anims.indexOfFirst { it.first == l.anim })
         val shortcut = android.widget.AutoCompleteTextView(this).apply {
             hint = "Atalho (ex.: Abertura)"; setText(l.group); threshold = 0
             setAdapter(ArrayAdapter(this@StudioActivity, android.R.layout.simple_dropdown_item_1line, Studio.groups()))
             setOnFocusChangeListener { _, f -> if (f) showDropDown() }
         }
-        box.addView(temp)
-        box.addView(label("Tempo na tela (segundos — 0 = até tocar de novo)")); box.addView(dur)
+        box.addView(label("Na tela")); box.addView(stay)
+        box.addView(label("Tempo na tela (segundos)")); box.addView(dur)
         box.addView(label("Animação")); box.addView(anim)
         box.addView(label("Atalho na bolinha (vários elementos podem usar o mesmo)")); box.addView(shortcut)
         dialog("Aparição", box) {
-            Studio.updateLayer(l.id) {
-                it.copy(temp = temp.isChecked, duration = dur.text.toString().toFloatOrNull()?.coerceIn(0f, 3600f) ?: 6f,
+            val mode = stay.selectedItemPosition
+            val d = if (mode == 1) 0f else (dur.text.toString().toFloatOrNull()?.coerceIn(1f, 3600f) ?: 6f)
+            Studio.updateLinked(l.id) {
+                it.copy(temp = mode != 2, visible = if (mode == 2) true else it.visible, duration = d,
                     anim = anims[anim.selectedItemPosition].first, group = shortcut.text.toString().trim())
             }
         }
