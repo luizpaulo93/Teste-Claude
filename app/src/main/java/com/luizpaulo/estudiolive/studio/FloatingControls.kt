@@ -366,10 +366,12 @@ class FloatingControls(private val svc: StudioService) {
         timerLabels.clear()
         val layers = Studio.current().layers
 
-        body.addView(title("Cenas"))
-        body.addView(scrollRow(Studio.scenes.mapIndexed { i, sc ->
-            chip(sc.name, i == Studio.currentIndex) { Studio.selectScene(i) }
-        }))
+        // Formato duplo: escolhe qual estúdio controlar (cada um tem suas cenas e elementos)
+        body.addView(title(if (svc.engine.formats == "hv") (if (Studio.editV) "Cenas · vertical" else "Cenas · horizontal") else "Cenas"))
+        val sceneChips = Studio.scenes.mapIndexed { i, sc -> chip(sc.name, i == Studio.currentIndex) { Studio.selectScene(i) } }
+        body.addView(scrollRow(if (svc.engine.formats == "hv")
+            listOf(chip(if (Studio.editV) "▯ ⇄" else "▭ ⇄", true) { Studio.editV = !Studio.editV }) + sceneChips
+        else sceneChips))
 
         // Elementos temporários: toque mostra, toque de novo esconde (amarelo = na tela)
         val groups = Studio.groups()
@@ -417,13 +419,6 @@ class FloatingControls(private val svc: StudioService) {
             val cv = Studio.view(cam)
             body.addView(title("Webcam"))
             val row = LinearLayout(svc).apply { gravity = Gravity.CENTER_VERTICAL }
-            if (svc.engine.formats == "hv") {
-                // Qual formato os controles mexem (e qual a prévia mostra)
-                row.addView(chip(if (Studio.editV) "▯" else "▭", true) {
-                    Studio.editV = !Studio.editV
-                    preview.layoutParams = (preview.layoutParams as LinearLayout.LayoutParams).apply { height = previewH() }
-                }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
-            }
             row.addView(chip("Canto " + cornerArrow(cv), false) { nextCorner(cam.id) }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
             row.addView(SeekBar(svc).apply {
                 max = 100

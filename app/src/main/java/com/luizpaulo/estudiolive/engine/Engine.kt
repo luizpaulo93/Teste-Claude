@@ -21,7 +21,6 @@ import com.luizpaulo.estudiolive.model.Layer
 import com.luizpaulo.estudiolive.model.SourceType
 import com.luizpaulo.estudiolive.model.isDynamicText
 import com.luizpaulo.estudiolive.net.LanShare
-import com.luizpaulo.estudiolive.model.asV
 import com.luizpaulo.estudiolive.util.ImageLoader
 import com.luizpaulo.estudiolive.util.Prefs
 import com.luizpaulo.estudiolive.util.TextRenderer
@@ -44,6 +43,8 @@ class Engine(private val ctx: Context) {
     private val sources = HashMap<String, Source>()
 
     @Volatile var program: List<Layer> = emptyList()
+    /** Cena do formato vertical (cenas e elementos próprios, independentes do horizontal). */
+    @Volatile var programV: List<Layer> = emptyList()
     @Volatile var selectedId: String? = null
     @Volatile var showSelection = true
     /** Modo de corte: as alças cortam a imagem em vez de redimensionar. */
@@ -237,14 +238,14 @@ class Engine(private val ctx: Context) {
     private fun ch() = if (drawV) canvasW else canvasH
 
     @Volatile var sceneKey: String = ""
+    @Volatile var sceneKeyV: String = ""
     /** Verdadeiro enquanto o dedo está arrastando/redimensionando na prévia (sem animação). */
     @Volatile var interacting = false
-    private var lastSceneKey = ""
-    private var lastLayers: List<Layer> = emptyList()
-    private var snapH: IntArray? = null
-    private var snapV: IntArray? = null
-    private var snapSize = 0
-    private var fadeStart = 0L
+
+    /** Estado da transição de cena de um formato (cada formato tem suas próprias cenas). */
+    private class Fade { var key = ""; var last: List<Layer> = emptyList(); var start = 0L; var fbo: IntArray? = null; var size = 0 }
+    private val fadeH = Fade()
+    private val fadeV = Fade()
     private val shownRect = HashMap<String, FloatArray>()
     private val rectAnim = HashMap<String, FloatArray>()
     private val rectStart = HashMap<String, Long>()
@@ -256,49 +257,45 @@ class Engine(private val ctx: Context) {
     }
 
     /** Detecta troca de cena e guarda a imagem da cena que está saindo. */
-    private fun checkSceneChange(layers: List<Layer>, now: Long) {
-        val key = sceneKey
-        if (key == lastSceneKey) { lastLayers = layers; return }
-        val prev = lastLayers
-        val first = lastSceneKey.isEmpty()
-        lastSceneKey = key
-        lastLayers = layers
+    private fun checkSceneChange(st: Fade, key: String, layers: List<Layer>, vert: Boolean, now: Long) {
+        if (key == st.key) { st.last = layers; return }
+        val prev = st.last
+        val first = st.key.isEmpty()
+        st.key = key
+        st.last = layers
         if (first || prev.isEmpty()) return
         try {
-            if (snapSize != canvasH) {
-                for (f in listOfNotNull(snapH, snapV)) { GLES20.glDeleteFramebuffers(1, intArrayOf(f[0]), 0); GLES20.glDeleteTextures(1, intArrayOf(f[1]), 0) }
-                snapH = null; snapV = null
-                snapSize = canvasH
+            val w = if (vert) canvasH else canvasW
+            val h = if (vert) canvasW else canvasH
+            if (st.size != canvasH) {
+                st.fbo?.let { GLES20.glDeleteFramebuffers(1, intArrayOf(it[0]), 0); GLES20.glDeleteTextures(1, intArrayOf(it[1]), 0) }
+                st.fbo = null
+                st.size = canvasH
             }
-            val old = prev.filter { it.type != SourceType.CAPTIONS }
-            for (vert in booleanArrayOf(false, true)) {
-                if (vert && !(formats.contains('v') || chV.busy)) continue
-                val w = if (vert) canvasH else canvasW
-                val h = if (vert) canvasW else canvasH
-                val f = (if (vert) snapV else snapH) ?: fbo(w, h).also { if (vert) snapV = it else snapH = it }
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, f[0])
-                GLES20.glViewport(0, 0, w, h)
-                GLES20.glClearColor(0f, 0f, 0f, 1f)
-                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                drawV = vert
-                drawScene(if (vert) old.map { it.asV() } else old, false, w.toFloat(), h.toFloat(), fade = false)
-                drawV = false
-            }
+            val f = st.fbo ?: fbo(w, h).also { st.fbo = it }
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, f[0])
+            GLES20.glViewport(0, 0, w, h)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            drawV = vert
+            drawScene(prev.filter { it.type != SourceType.CAPTIONS }, false, w.toFloat(), h.toFloat(), fade = false)
+            drawV = false
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-            fadeStart = now
+            st.start = now
         } catch (e: Exception) {
             Log.e(TAG, "transição", e)
             drawV = false
-            fadeStart = 0L
+            st.start = 0L
         }
     }
 
     /** Desenha a cena anterior por cima, sumindo (≈0,4 s). */
     private fun drawFade(now: Long) {
-        if (fadeStart == 0L) return
-        val t = (now - fadeStart) / SCENE_FADE_NS.toFloat()
-        if (t >= 1f) { fadeStart = 0L; return }
-        val f = (if (drawV) snapV else snapH) ?: return
+        val st = if (drawV) fadeV else fadeH
+        if (st.start == 0L) return
+        val t = (now - st.start) / SCENE_FADE_NS.toFloat()
+        if (t >= 1f) { st.start = 0L; return }
+        val f = st.fbo ?: return
         val a = 1f - easeIO(t)
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
@@ -414,9 +411,13 @@ class Engine(private val ctx: Context) {
     private var lastProgram: List<Layer>? = null
 
     /** Antes de desenhar: atualiza textos dinâmicos e liga/desliga os vídeos conforme a cena. */
-    private fun prepare(layers: List<Layer>) {
+    private var lastProgramV: List<Layer>? = null
+
+    private fun prepare(layersH: List<Layer>, layersV: List<Layer>) {
         // Contagem rápida: fica na tela até chegar a zero (mesmo se pausar) e sai 1,5 s depois.
         val now = System.nanoTime()
+        val changed = layersH !== lastProgram || layersV !== lastProgramV
+        val layers = if (layersV.isEmpty()) layersH else layersH + layersV
         for (l in layers) {
             if (!l.temp || l.type != SourceType.TIMER || l.timerMode != "down") continue
             val st = tempShow[l.id] ?: continue
@@ -426,8 +427,9 @@ class Engine(private val ctx: Context) {
             if (!l.type.isDynamicText || !l.visible) continue
             (sources[l.sourceKey] as? DynamicTextSource)?.sync(l)
         }
-        if (layers !== lastProgram) {
-            lastProgram = layers
+        if (changed) {
+            lastProgram = layersH
+            lastProgramV = layersV
             val onAir = layers.filter { it.type == SourceType.VIDEO && it.visible }.associateBy { it.sourceKey }
             for ((k, s) in sources) {
                 if (s !is VideoSource) continue
@@ -456,7 +458,7 @@ class Engine(private val ctx: Context) {
             virtualDisplay?.release()
             projection = mp
             screenVisible = true
-            val (w, h) = screenSize()
+            val (w, h) = captureSize()
             virtualDisplay = try {
                 mp.createVirtualDisplay(
                     "EstudioLive", w, h, ctx.resources.displayMetrics.densityDpi,
@@ -471,6 +473,7 @@ class Engine(private val ctx: Context) {
     }
 
     fun onProjectionStopped() {
+        capSize = null
         gl.post {
             (sources["screen"] as? ScreenSource)?.detach()
             try { virtualDisplay?.release() } catch (_: Exception) {}
@@ -480,7 +483,34 @@ class Engine(private val ctx: Context) {
         audio.setSystem(null)
     }
 
+    /** Tamanho do que está sendo capturado (um app ou a tela), informado pelo Android 14+. */
+    @Volatile private var capSize: Pair<Int, Int>? = null
+
+    /** Tamanho da captura: o do conteúdo capturado (se o Android informou) ou o da tela. */
+    fun captureSize(): Pair<Int, Int> = capSize ?: screenSize()
+
+    /**
+     * O conteúdo capturado mudou de tamanho (ex.: tablet girou para em pé, ou o app compartilhado
+     * mudou de orientação): a captura passa a ter a mesma orientação, sem esticar.
+     */
+    fun onCapturedResize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val scale = min(1f, 2560f / max(width, height))
+        val w = (width * scale).toInt() and 1.inv()
+        val h = (height * scale).toInt() and 1.inv()
+        capSize = w to h
+        gl.post {
+            val vd = virtualDisplay ?: return@post
+            try {
+                vd.resize(w, h, ctx.resources.displayMetrics.densityDpi)
+                (sources["screen"] as? ScreenSource)?.resize(w, h)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun onDisplayChanged() {
+        if (capSize != null && android.os.Build.VERSION.SDK_INT >= 34) return // o Android avisa o tamanho certo
         gl.post {
             val vd = virtualDisplay ?: return@post
             val (w, h) = screenSize()
@@ -545,13 +575,16 @@ class Engine(private val ctx: Context) {
             if (s is LocalCameraSource) s.watchdog(now)
         }
         val layers = program
-        prepare(layers)
-        checkSceneChange(layers, now)
+        val fm0 = formats
+        val useV = chV.busy || fm0.contains('v')
+        val vProg = if (useV) programV else emptyList()
+        prepare(layers, vProg)
+        checkSceneChange(fadeH, sceneKey, layers, false, now)
+        if (useV) checkSceneChange(fadeV, sceneKeyV, vProg, true, now)
         // Prévia a 60 quadros/s (mais responsiva); gravação e live a 30.
         encodeTick = !encodeTick
-        val fm = formats
-        val needV = chV.busy || fm.contains('v')
-        val vLayers = if (needV) layers.map { it.asV() } else emptyList()
+        val fm = fm0
+        val vLayers = vProg
         for (c in chains) {
             if (!encodeTick) break
             val lanO = c.lanOut

@@ -234,8 +234,9 @@ data class Scene(val id: String = newId(), val name: String, val layers: List<La
 
 fun newId(): String = UUID.randomUUID().toString().substring(0, 8)
 
-class SceneStore(context: Context) {
-    private val file = File(context.filesDir, "scenes.json")
+/** Cenas de um formato. [seed] = cenas iniciais se o arquivo ainda não existir. */
+class SceneStore(context: Context, fileName: String = "scenes.json", seed: (() -> Pair<List<Scene>, Int>)? = null) {
+    private val file = File(context.filesDir, fileName)
     val scenes = mutableListOf<Scene>()
     var current = 0
 
@@ -246,6 +247,11 @@ class SceneStore(context: Context) {
                 val arr = o.getJSONArray("scenes")
                 for (i in 0 until arr.length()) scenes += Scene.fromJson(arr.getJSONObject(i))
                 current = o.optInt("current", 0)
+            } else if (seed != null) {
+                val (list, cur) = seed()
+                scenes += list
+                current = cur
+                if (scenes.isNotEmpty()) save()
             }
         } catch (_: Exception) {
         }

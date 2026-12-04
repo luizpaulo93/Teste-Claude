@@ -127,6 +127,10 @@ class StudioService : Service() {
             override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
                 engine.screenVisible = isVisible
             }
+
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                engine.onCapturedResize(width, height)
+            }
         }, Handler(Looper.getMainLooper()))
         engine.setProjection(mp)
     }

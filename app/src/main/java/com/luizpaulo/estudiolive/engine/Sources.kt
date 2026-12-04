@@ -85,7 +85,7 @@ class ScreenSource(private val engine: Engine) : OesSource("screen") {
 
     fun attach() {
         val vd = engine.virtualDisplay ?: return
-        val (w, h) = engine.screenSize()
+        val (w, h) = engine.captureSize()
         width = w; height = h
         surfaceTexture.setDefaultBufferSize(w, h)
         vd.surface = surface
