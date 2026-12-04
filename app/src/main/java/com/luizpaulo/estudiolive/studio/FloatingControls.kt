@@ -374,9 +374,9 @@ class FloatingControls(private val svc: StudioService) {
             // Qual estúdio os controles mexem: horizontal, vertical ou os dois ao mesmo tempo
             body.addView(title("Controlar"))
             body.addView(grid(3, listOf(
-                chip("▭ Horizontal", !Studio.both && !Studio.editV) { Studio.both = false; Studio.editV = false },
-                chip("▯ Vertical", !Studio.both && Studio.editV) { Studio.both = false; Studio.editV = true },
-                chip("▭▯ Os dois", Studio.both) { Studio.both = true },
+                chip("▭ Horiz.", !Studio.both && !Studio.editV) { Studio.both = false; Studio.editV = false },
+                chip("▯ Vert.", !Studio.both && Studio.editV) { Studio.both = false; Studio.editV = true },
+                chip("Ambos", Studio.both) { Studio.both = true },
             )))
         }
         body.addView(title("Cenas"))

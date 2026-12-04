@@ -31,7 +31,8 @@ object StudioControl {
     /** Formatos de saída para os botões do popup: segue os formatos ligados e a última escolha. */
     fun targets(ctx: Context): List<Boolean> = when (Prefs.formats(ctx)) {
         "v" -> listOf(true)
-        "hv" -> targetsOf(Prefs.targets(ctx))
+        // Formato duplo: segue o "Controlar" do popup (horizontal, vertical ou os dois)
+        "hv" -> if (Studio.both) listOf(false, true) else listOf(Studio.editV)
         else -> listOf(false)
     }
 
