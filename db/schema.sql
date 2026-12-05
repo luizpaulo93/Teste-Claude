@@ -985,3 +985,37 @@ create index if not exists lives_youtube_idx on live_sessions (youtube_id);
 -- ============================================================================
 drop table if exists screen_signals;
 drop table if exists screen_casts;
+
+-- ============================================================================
+-- Versão 41: turmas à venda. Cada turma pode ter preço mensal, anual e/ou vitalício (em centavos) e uma
+-- categoria na vitrine. purchases: cada compra/assinatura, de qualquer empresa de pagamento (avisada por
+-- webhook); quando o pagamento entra o aluno vai para a turma, quando a assinatura acaba ele sai
+-- (se não tiver outra compra ativa).
+-- ============================================================================
+alter table classes add column if not exists for_sale boolean not null default false;
+alter table classes add column if not exists price_monthly int;
+alter table classes add column if not exists price_yearly int;
+alter table classes add column if not exists price_lifetime int;
+alter table classes add column if not exists sale_text text not null default '';
+alter table classes add column if not exists cover_url text not null default '';
+-- categoria na vitrine: enem | cesupa | concurso
+alter table classes add column if not exists category text not null default 'enem';
+create table if not exists purchases (
+  id text primary key,
+  provider text not null,             -- empresa de pagamento (stripe, asaas, mercadopago, hotmart…)
+  email text not null,
+  class_id text not null,
+  plan text not null,                 -- monthly | yearly | lifetime
+  status text not null default 'pending', -- pending | active | past_due | canceled
+  amount int not null default 0,      -- centavos
+  checkout_ref text,                  -- id do pagamento/checkout na empresa
+  customer_ref text not null default '',
+  subscription_ref text not null default '',
+  current_period_end timestamptz,
+  cancel_at_period_end boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (provider, checkout_ref)
+);
+create index if not exists purchases_email_idx on purchases (email, status);
+create index if not exists purchases_sub_idx on purchases (provider, subscription_ref);
