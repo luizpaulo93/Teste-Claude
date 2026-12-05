@@ -5,7 +5,7 @@ import { bool, dateOrNull, fail, refreshCatalog, requireAdminAction, str, type A
 import { emailKey, newId, sql, tx } from '@/lib/db';
 import { BOOTSTRAP_ADMIN } from '@/lib/session';
 import { isDocId } from '@/lib/utils';
-import { parseMoney } from '@/lib/sales';
+import { endManual, grantManual, parseMoney } from '@/lib/sales';
 import { kiwifyConnected, getKiwify, listProducts, type KiwifyProduct } from '@/lib/kiwify';
 
 const EMAIL_RE = /^[^\s@/]+@[^\s@/]+\.[^\s@/]{2,}$/;
@@ -266,6 +266,36 @@ export async function kiwifyProducts(): Promise<{ products?: KiwifyProduct[]; er
     await requireAdminAction();
     if (!kiwifyConnected(await getKiwify())) return { connected: false, products: [] };
     return { connected: true, products: await listProducts() };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+/** Liberar a turma manualmente (sem pagamento) para um ou mais e-mails, sem prazo ou até uma data. */
+export async function releaseClass(fd: FormData): Promise<ActionResult & { count?: number }> {
+  try {
+    await requireAdminAction();
+    const classId = str(fd, 'class_id', 64);
+    if (!isDocId(classId) || !(await sql.one(`select 1 from classes where id = $1`, [classId]))) return { error: 'Turma não encontrada.' };
+    const emails = [...new Set(str(fd, 'emails', 20000).toLowerCase().split(/[\s,;]+/).filter((e) => EMAIL_RE.test(e)))].slice(0, 500);
+    if (!emails.length) return { error: 'Digite pelo menos um e-mail válido.' };
+    const untilRaw = str(fd, 'until', 10);
+    const until = /^\d{4}-\d{2}-\d{2}$/.test(untilRaw) ? new Date(`${untilRaw}T23:59:59-03:00`).toISOString() : null;
+    if (until && Date.parse(until) <= Date.now()) return { error: 'A data precisa ser no futuro.' };
+    const count = await grantManual(classId, emails, until);
+    refresh();
+    return { ok: true, count };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function endRelease(classId: string, email: string): Promise<ActionResult> {
+  try {
+    await requireAdminAction();
+    await endManual(String(classId), String(email).toLowerCase());
+    refresh();
+    return { ok: true };
   } catch (e) {
     return fail(e);
   }

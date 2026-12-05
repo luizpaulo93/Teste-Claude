@@ -82,6 +82,38 @@ export async function grantAccess(email: string, classId: string, name = '') {
   invalidateViewers();
 }
 
+/**
+ * Liberação manual (sem pagamento): coloca os e-mails na turma e registra como "manual" — sem prazo ou até uma data.
+ * Não entra na receita do faturamento.
+ */
+export async function grantManual(classId: string, emails: string[], until: string | null) {
+  let n = 0;
+  for (const email of emails) {
+    const name = (await sql.one<{ n: string }>(`select coalesce(full_name, '') as n from users where lower(email) = $1 limit 1`, [email]))?.n ?? '';
+    // liberação manual anterior desta turma para a mesma pessoa: substitui (nova validade)
+    await sql.exec(`update purchases set status = 'ended', updated_at = now() where provider = 'manual' and email = $1 and class_id = $2 and status = 'active'`, [
+      email,
+      classId,
+    ]);
+    await sql.exec(
+      `insert into purchases (id, provider, email, class_id, plan, status, checkout_ref, current_period_end) values ($1, 'manual', $2, $3, 'manual', 'active', $1, $4)`,
+      [newId(), email, classId, until],
+    );
+    await grantAccess(email, classId, name);
+    n++;
+  }
+  return n;
+}
+
+/** Tira a liberação manual de uma pessoa (e a turma, se não tiver outra compra valendo). */
+export async function endManual(classId: string, email: string) {
+  await sql.exec(`update purchases set status = 'ended', updated_at = now() where provider = 'manual' and email = $1 and class_id = $2 and status = 'active'`, [
+    email,
+    classId,
+  ]);
+  await revokeAccess(email, classId);
+}
+
 /** Compra acabou (cancelou, reembolso, chargeback): sai da turma, a não ser que tenha outra compra valendo. */
 export async function revokeAccess(email: string, classId: string) {
   if (!email) return;
@@ -100,7 +132,8 @@ export async function revokeAccess(email: string, classId: string) {
 export async function revokeExpired() {
   const gone = await sql.query<{ id: string; email: string; class_id: string }>(
     `update purchases set status = 'ended', updated_at = now()
-      where status = 'canceled' and current_period_end is not null and current_period_end <= now()
+      where (status = 'canceled' or (provider = 'manual' and status = 'active'))
+        and current_period_end is not null and current_period_end <= now()
       returning id, email, class_id`,
   );
   for (const p of gone) await revokeAccess(p.email, p.class_id);

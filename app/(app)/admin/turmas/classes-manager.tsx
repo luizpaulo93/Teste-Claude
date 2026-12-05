@@ -1,6 +1,6 @@
 'use client';
 
-import { Pencil, Plus, Trash2, UsersRound } from 'lucide-react';
+import { KeyRound, Pencil, Plus, Trash2, UsersRound } from 'lucide-react';
 import Link from 'next/link';
 import { useState } from 'react';
 import { ActionForm } from '@/components/admin/action-form';
@@ -9,6 +9,7 @@ import { ActionButton, Modal, SubmitButton, Switch } from '@/components/ui-clien
 import type { ClassGroup, Course } from '@/lib/types';
 import { deleteClass, saveClass } from '../people-actions';
 import { SaleFields, type SaleInfo } from './sale-fields';
+import { ReleaseModal, type Release } from './release-modal';
 
 export function ClassesManager({
   classes,
@@ -16,6 +17,7 @@ export function ClassesManager({
   courses,
   counts,
   sales = {},
+  releases = {},
 }: {
   classes: ClassGroup[];
   links: { class_id: string; course_id: string }[];
@@ -23,7 +25,10 @@ export function ClassesManager({
   counts: Record<string, number>;
   /** venda de cada turma (categoria, produto da Kiwify, preços, checkout) */
   sales?: Record<string, SaleInfo>;
+  /** liberações manuais (sem pagamento) de cada turma */
+  releases?: Record<string, Release[]>;
 }) {
+  const [release, setRelease] = useState<{ id: string; name: string } | null>(null);
   const [edit, setEdit] = useState<{ cls?: ClassGroup } | null>(null);
   const coursesOf = (id: string) => links.filter((l) => l.class_id === id).map((l) => l.course_id);
 
@@ -70,6 +75,9 @@ export function ClassesManager({
                   )}
                 </div>
                 <div className="mt-4 flex justify-end gap-1 border-t border-line pt-3">
+                  <Button variant="ghost" size="sm" onClick={() => setRelease({ id: c.id, name: c.name })} className="mr-auto">
+                    <KeyRound className="size-3.5" /> Liberar manualmente
+                  </Button>
                   <Button variant="ghost" size="sm" onClick={() => setEdit({ cls: c })}>
                     <Pencil className="size-3.5" /> Editar
                   </Button>
@@ -93,6 +101,7 @@ export function ClassesManager({
         <EmptyState icon={<UsersRound className="size-6" />} title="Nenhuma turma" />
       )}
 
+      <ReleaseModal cls={release} releases={release ? (releases[release.id] ?? []) : []} onClose={() => setRelease(null)} />
       <Modal open={Boolean(edit)} onClose={() => setEdit(null)} title={edit?.cls ? 'Editar turma' : 'Nova turma'} size="lg">
         {edit && (
           <ActionForm action={saveClass} success="Turma salva" onSuccess={() => setEdit(null)} className="space-y-4">
