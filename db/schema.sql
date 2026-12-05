@@ -1050,3 +1050,11 @@ create table if not exists payment_events (
   unique (provider, order_ref, event)
 );
 create index if not exists payment_events_time_idx on payment_events (created_at desc);
+
+-- ============================================================================
+-- Versão 43: vendas pelo Asaas, criadas pela plataforma.
+-- Ao salvar uma turma à venda, a plataforma cria (ou atualiza) no Asaas um link de pagamento por plano
+-- (mensal e anual = assinatura; vitalício = pagamento único). asaas_links guarda, por plano:
+-- { id, url, value (centavos), billing, active }. Os links do checkout (checkout_*) passam a ser os do Asaas.
+-- ============================================================================
+alter table classes add column if not exists asaas_links jsonb not null default '{}'::jsonb;

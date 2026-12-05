@@ -19,7 +19,7 @@ const EVENT: Record<string, { label: string; tone: 'success' | 'warning' | 'dang
 };
 const PLAN: Record<string, string> = { monthly: 'Mensal', yearly: 'Anual', lifetime: 'Vitalício' };
 
-/** Faturamento das vendas (Kiwify): receita, assinaturas, cancelamentos e reembolsos. Admin e equipe do faturamento. */
+/** Faturamento das vendas (Asaas ou Kiwify): receita, assinaturas, cancelamentos e reembolsos. Admin e equipe do faturamento. */
 export default async function Faturamento() {
   const viewer = await requireViewer();
   if (!viewer.canBilling) redirect('/');
@@ -66,13 +66,13 @@ export default async function Faturamento() {
 
   return (
     <>
-      <PageHeader eyebrow="Vendas pela Kiwify" title="Faturamento" />
+      <PageHeader eyebrow="Vendas" title="Faturamento" />
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Stat label="Receita do mês" value={brl(money?.month ?? 0)} hint={money?.lost_month ? `${brl(money.lost_month)} em reembolsos` : 'já descontados reembolsos'} icon={<Wallet className="size-4" />} />
         <Stat label="Receita do ano" value={brl(money?.year ?? 0)} icon={<TrendingUp className="size-4" />} />
         <Stat label="Assinaturas ativas" value={subs?.active ?? 0} hint={`${brl(subs?.mrr ?? 0)} por mês`} icon={<Repeat className="size-4" />} />
         <Stat label="Vitalícios" value={subs?.lifetime ?? 0} icon={<InfinityIcon className="size-4" />} />
-        <Stat label="Atrasadas" value={subs?.late ?? 0} hint="a Kiwify tenta cobrar de novo" icon={<CalendarClock className="size-4" />} />
+        <Stat label="Atrasadas" value={subs?.late ?? 0} hint="o gateway tenta cobrar de novo" icon={<CalendarClock className="size-4" />} />
         <Stat label="Cancelamentos no mês" value={money?.cancels_month ?? 0} icon={<ArrowDownRight className="size-4" />} />
         <Stat label="Reembolsos no mês" value={money?.refunds_month ?? 0} icon={<ArrowDownRight className="size-4" />} />
       </div>
@@ -132,7 +132,7 @@ export default async function Faturamento() {
           </ul>
         ) : (
           <div className="p-6">
-            <EmptyState icon={<Wallet className="size-5" />} title="Nenhuma venda ainda" description="As vendas aparecem aqui quando a Kiwify avisar a plataforma." />
+            <EmptyState icon={<Wallet className="size-5" />} title="Nenhuma venda ainda" description="As vendas aparecem aqui quando o Asaas ou a Kiwify avisar a plataforma." />
           </div>
         )}
       </Card>

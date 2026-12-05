@@ -17,7 +17,7 @@ export async function generateMetadata({ params }: { params: Promise<{ id: strin
 
 /**
  * Página de vendas da turma, montada pela plataforma: capa, texto, o que vem junto e os planos.
- * O pagamento é no checkout da Kiwify (cartão e Pix); o aviso dela libera a turma para o e-mail da compra.
+ * O pagamento é no checkout do Asaas ou da Kiwify (Pix e cartão); o aviso do pagamento libera a turma para o e-mail da compra.
  */
 export default async function SalesPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
@@ -92,14 +92,14 @@ export default async function SalesPage({ params }: { params: Promise<{ id: stri
               {p.key === 'lifetime' ? 'Comprar' : 'Assinar'}
             </a>
             <p className="mt-2 text-center text-[11px] text-muted">
-              {p.key === 'lifetime' ? 'Pagamento único: cartão (parcelado) ou Pix' : `Renova ${p.key === 'yearly' ? 'todo ano' : 'todo mês'}. Cancele quando quiser.`}
+              {p.key === 'lifetime' ? 'Pagamento único: Pix ou cartão' : `Renova ${p.key === 'yearly' ? 'todo ano' : 'todo mês'}. Cancele quando quiser.`}
             </p>
           </div>
         ))}
         <div className="flex items-start gap-2 rounded-xl border border-line bg-surface p-4 text-xs text-ink-2">
           <ShieldCheck className="mt-0.5 size-4 shrink-0 text-success" />
           <span>
-            Pagamento seguro pela Kiwify. <b className="text-ink">Use no checkout o mesmo e-mail do Google</b> com que você entra na plataforma
+            Pagamento seguro por Pix ou cartão. <b className="text-ink">Use no checkout o mesmo e-mail do Google</b> com que você entra na plataforma
             {viewer ? (
               <>
                 {' '}

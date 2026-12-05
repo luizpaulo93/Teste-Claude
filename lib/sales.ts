@@ -1,5 +1,6 @@
 import 'server-only';
 import { revalidateTag } from 'next/cache';
+import { cancelSubscription, getCustomer, getSubscription } from '@/lib/asaas';
 import { emailKey, newId, sql } from '@/lib/db';
 
 /** Categorias da vitrine (escolhidas ao criar a turma) */
@@ -48,8 +49,7 @@ export const classForSale = (id: string) =>
     [id],
   );
 
-export const brl = (cents: number | null | undefined) =>
-  cents == null ? '' : (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+export const brl = (cents: number | null | undefined) => (cents == null ? '' : (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }));
 
 /** "R$ 49,90" / "49.90" / "49,9" → 4990 centavos (vazio = sem esse plano) */
 export function parseMoney(v: string): number | null {
@@ -91,10 +91,10 @@ export async function grantManual(classId: string, emails: string[], until: stri
   for (const email of emails) {
     const name = (await sql.one<{ n: string }>(`select coalesce(full_name, '') as n from users where lower(email) = $1 limit 1`, [email]))?.n ?? '';
     // liberação manual anterior desta turma para a mesma pessoa: substitui (nova validade)
-    await sql.exec(`update purchases set status = 'ended', updated_at = now() where provider = 'manual' and email = $1 and class_id = $2 and status = 'active'`, [
-      email,
-      classId,
-    ]);
+    await sql.exec(
+      `update purchases set status = 'ended', updated_at = now() where provider = 'manual' and email = $1 and class_id = $2 and status = 'active'`,
+      [email, classId],
+    );
     await sql.exec(
       `insert into purchases (id, provider, email, class_id, plan, status, checkout_ref, current_period_end) values ($1, 'manual', $2, $3, 'manual', 'active', $1, $4)`,
       [newId(), email, classId, until],
@@ -128,11 +128,14 @@ export async function revokeAccess(email: string, classId: string) {
   invalidateViewers();
 }
 
-/** Assinaturas canceladas cujo período pago já acabou: tira o acesso (roda de vez em quando). */
+/**
+ * Assinaturas canceladas cujo período pago já acabou, liberações manuais vencidas e cobranças do Asaas atrasadas
+ * há mais de 7 dias: tira o acesso (roda de vez em quando).
+ */
 export async function revokeExpired() {
   const gone = await sql.query<{ id: string; email: string; class_id: string }>(
     `update purchases set status = 'ended', updated_at = now()
-      where (status = 'canceled' or (provider = 'manual' and status = 'active'))
+      where (status = 'canceled' or (provider = 'manual' and status = 'active') or (provider = 'asaas' and status = 'past_due'))
         and current_period_end is not null and current_period_end <= now()
       returning id, email, class_id`,
   );
@@ -183,7 +186,17 @@ export async function applyKiwifyEvent(p: Obj) {
 
   const end = canceled ? accessUntil || nextPay : nextPay;
   // lançamento do faturamento (a Kiwify reenvia avisos: o mesmo pedido + evento conta uma vez só)
-  const kind = /subscription_renewed/.test(event) ? 'renewed' : approved ? 'approved' : late ? 'late' : canceled ? 'canceled' : refunded ? 'refunded' : 'chargeback';
+  const kind = /subscription_renewed/.test(event)
+    ? 'renewed'
+    : approved
+      ? 'approved'
+      : late
+        ? 'late'
+        : canceled
+          ? 'canceled'
+          : refunded
+            ? 'refunded'
+            : 'chargeback';
   const fresh = await sql.one<{ id: string }>(
     `insert into payment_events (id, provider, order_ref, event, email, class_id, plan, amount) values ($1, 'kiwify', $2, $3, $4, $5, $6, $7)
      on conflict (provider, order_ref, event) do nothing returning id`,
@@ -201,11 +214,150 @@ export async function applyKiwifyEvent(p: Obj) {
        cancel_at_period_end = excluded.cancel_at_period_end, updated_at = now()`,
     [newId(), email, classId, plan, status, amount, ref, subId, end, canceled],
   );
-  const target = classId || (await sql.one<{ class_id: string }>(`select class_id from purchases where provider = 'kiwify' and checkout_ref = $1`, [ref]))?.class_id || '';
+  const target =
+    classId || (await sql.one<{ class_id: string }>(`select class_id from purchases where provider = 'kiwify' and checkout_ref = $1`, [ref]))?.class_id || '';
   if (approved) await grantAccess(email, target, name);
   else if (refunded || charged || (canceled && (hasAccess === false || !end || Date.parse(end) <= Date.now()))) {
     if (canceled) await sql.exec(`update purchases set status = 'ended' where provider = 'kiwify' and checkout_ref = $1`, [ref]);
     await revokeAccess(email, target);
   }
   return { ok: true, status, classId: target };
+}
+
+// ------------------------------------------------------------------ avisos do Asaas
+/** Dias que o aluno continua com acesso depois que a cobrança da assinatura vence sem pagar. */
+const GRACE_DAYS = 7;
+const addDays = (iso: string, n: number) => new Date(Date.parse(iso) + n * 86_400_000).toISOString();
+function addCycle(iso: string, plan: string) {
+  const d = new Date(`${iso.slice(0, 10)}T12:00:00Z`);
+  if (plan === 'yearly') d.setUTCFullYear(d.getUTCFullYear() + 1);
+  else d.setUTCMonth(d.getUTCMonth() + 1);
+  return d.toISOString();
+}
+
+/** Turma e plano de um link de pagamento criado pela plataforma. */
+const classOfLink = (linkId: string) =>
+  linkId
+    ? sql.one<{ id: string; plan: string }>(`select c.id, l.key as plan from classes c, jsonb_each(c.asaas_links) l where l.value->>'id' = $1 limit 1`, [
+        linkId,
+      ])
+    : Promise.resolve(null);
+
+interface Purchase {
+  email: string;
+  class_id: string;
+  plan: string;
+  status: string;
+  current_period_end: string | null;
+}
+const purchaseOf = (ref: string) =>
+  sql.one<Purchase>(
+    `select email, class_id, plan, status, current_period_end::text as current_period_end from purchases where provider = 'asaas' and checkout_ref = $1`,
+    [ref],
+  );
+
+/**
+ * Aplica um aviso do Asaas. Pagamento confirmado ou recebido → turma liberada (assinatura: até a próxima
+ * cobrança). Atrasado → continua por mais 7 dias. Reembolso ou chargeback → sai na hora (e a assinatura para).
+ * Assinatura cancelada → vale até o fim do período pago. Vendas que não são de turmas da plataforma são ignoradas.
+ */
+export async function applyAsaasEvent(body: Obj) {
+  const event = text(body.event).toUpperCase();
+  if (body.payment && typeof body.payment === 'object') return asaasPayment(event, body.payment as Obj);
+  if (body.subscription && typeof body.subscription === 'object') return asaasSubscription(event, body.subscription as Obj);
+  return { ok: true, ignored: event };
+}
+
+async function asaasPayment(event: string, p: Obj) {
+  const kind = /^PAYMENT_(CONFIRMED|RECEIVED)$/.test(event)
+    ? 'approved'
+    : event === 'PAYMENT_OVERDUE'
+      ? 'late'
+      : event === 'PAYMENT_REFUNDED'
+        ? 'refunded'
+        : /^PAYMENT_CHARGEBACK/.test(event)
+          ? 'chargeback'
+          : '';
+  if (!kind) return { ok: true, ignored: event };
+  const payId = text(p.id);
+  const subId = text(p.subscription);
+  const ref = subId || payId;
+  if (!ref) return { ok: false, reason: 'sem cobrança' };
+  const prev = await purchaseOf(ref);
+
+  // qual turma: pelo link da plataforma; renovação da assinatura: pela compra já registrada ou pela assinatura
+  let hit = await classOfLink(text(p.paymentLink));
+  if (!hit && !prev && subId) hit = await classOfLink(text((await getSubscription(subId)).paymentLink));
+  if (!hit && !prev) return { ok: true, ignored: 'cobrança de fora da plataforma' };
+  const classId = hit?.id || prev?.class_id || '';
+  const plan = hit?.plan || prev?.plan || (subId ? 'monthly' : 'lifetime');
+  // atraso de quem nunca pagou (ex.: Pix gerado e não pago): nada a fazer
+  if (kind === 'late' && (!subId || !prev || !['active', 'past_due'].includes(prev.status))) return { ok: true, ignored: event };
+
+  let email = prev?.email ?? '';
+  let name = '';
+  if (!email || kind === 'approved') {
+    const cust = text(p.customer) ? await getCustomer(text(p.customer)) : null;
+    email = email || (cust?.email ?? '').trim().toLowerCase();
+    name = cust?.name ?? '';
+  }
+  if (!email) return { ok: false, reason: 'cliente sem e-mail' };
+  const amount = Math.round((Number(p.value) || 0) * 100);
+  const due = text(p.dueDate) || new Date().toISOString();
+
+  // cartão manda "confirmado" e depois "recebido" da mesma cobrança: conta uma vez só
+  if (
+    kind === 'approved' &&
+    (await sql.one(`select 1 from payment_events where provider = 'asaas' and order_ref = $1 and event in ('approved', 'renewed')`, [payId || ref]))
+  )
+    return { ok: true, duplicate: true };
+  const ledger = kind === 'approved' && subId && prev ? 'renewed' : kind;
+  const fresh = await sql.one<{ id: string }>(
+    `insert into payment_events (id, provider, order_ref, event, email, class_id, plan, amount) values ($1, 'asaas', $2, $3, $4, $5, $6, $7)
+     on conflict (provider, order_ref, event) do nothing returning id`,
+    [newId(), payId || ref, ledger, email, classId, plan, amount],
+  );
+  if (!fresh) return { ok: true, duplicate: true };
+
+  const status = kind === 'approved' ? 'active' : kind === 'late' ? 'past_due' : kind;
+  const end = kind === 'approved' ? (subId ? addCycle(due, plan) : null) : kind === 'late' ? addDays(due, GRACE_DAYS) : null;
+  await sql.exec(
+    `insert into purchases (id, provider, email, class_id, plan, status, amount, checkout_ref, customer_ref, subscription_ref, current_period_end)
+     values ($1, 'asaas', $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     on conflict (provider, checkout_ref) do update set
+       status = excluded.status,
+       class_id = case when excluded.class_id <> '' then excluded.class_id else purchases.class_id end,
+       amount = case when excluded.amount > 0 then excluded.amount else purchases.amount end,
+       current_period_end = case when excluded.status in ('active', 'past_due') then excluded.current_period_end else purchases.current_period_end end,
+       cancel_at_period_end = false, updated_at = now()`,
+    [newId(), email, classId, plan, status, amount, ref, text(p.customer), subId, end],
+  );
+  if (kind === 'approved') await grantAccess(email, classId, name);
+  else if (kind === 'refunded' || kind === 'chargeback') {
+    await revokeAccess(email, classId);
+    // assinatura: para de cobrar quem saiu
+    if (subId) await cancelSubscription(subId).catch((e) => console.error('[asaas] cancelar assinatura', subId, e));
+  }
+  return { ok: true, status, classId };
+}
+
+async function asaasSubscription(event: string, s: Obj) {
+  if (!/^SUBSCRIPTION_(INACTIVATED|DELETED)$/.test(event)) return { ok: true, ignored: event };
+  const subId = text(s.id);
+  const prev = subId ? await purchaseOf(subId) : null;
+  if (!prev) return { ok: true, ignored: 'assinatura sem compra registrada' };
+  // já saiu por reembolso/chargeback (a própria plataforma parou a assinatura) ou já cancelada
+  if (!['active', 'past_due'].includes(prev.status)) return { ok: true, duplicate: true };
+  await sql.exec(
+    `insert into payment_events (id, provider, order_ref, event, email, class_id, plan, amount) values ($1, 'asaas', $2, 'canceled', $3, $4, $5, 0)
+     on conflict (provider, order_ref, event) do nothing`,
+    [newId(), subId, prev.email, prev.class_id, prev.plan],
+  );
+  const stillPaid = prev.current_period_end && Date.parse(prev.current_period_end) > Date.now();
+  await sql.exec(`update purchases set status = $2, cancel_at_period_end = true, updated_at = now() where provider = 'asaas' and checkout_ref = $1`, [
+    subId,
+    stillPaid ? 'canceled' : 'ended',
+  ]);
+  if (!stillPaid) await revokeAccess(prev.email, prev.class_id);
+  return { ok: true, status: stillPaid ? 'canceled' : 'ended', classId: prev.class_id };
 }

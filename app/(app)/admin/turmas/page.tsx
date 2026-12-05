@@ -11,7 +11,7 @@ export default async function AdminClasses() {
     getCatalogData(),
     sql.query<SaleInfo & { id: string }>(
       `select id, category, for_sale, kiwify_product, price_monthly, price_yearly, price_lifetime, checkout_monthly, checkout_yearly, checkout_lifetime,
-              sale_text, cover_url from classes`,
+              sale_text, cover_url, asaas_links from classes`,
     ),
     sql.query<{ class_id: string; n: number }>(`select class_id, count(*)::int as n from students where class_id is not null group by 1`),
     sql.query<{ class_id: string; email: string; until: string | null }>(

@@ -1,12 +1,14 @@
 'use server';
 
 import { revalidatePath, updateTag } from 'next/cache';
+import { headers } from 'next/headers';
 import { bool, dateOrNull, fail, refreshCatalog, requireAdminAction, str, type ActionResult } from '@/lib/admin/guard';
 import { emailKey, newId, sql, tx } from '@/lib/db';
 import { BOOTSTRAP_ADMIN } from '@/lib/session';
 import { isDocId } from '@/lib/utils';
 import { endManual, grantManual, parseMoney } from '@/lib/sales';
 import { kiwifyConnected, getKiwify, listProducts, type KiwifyProduct } from '@/lib/kiwify';
+import { AsaasError, asaasConnected, deactivateLinks, getAsaas, syncClassLinks, type AsaasLinks } from '@/lib/asaas';
 
 const EMAIL_RE = /^[^\s@/]+@[^\s@/]+\.[^\s@/]{2,}$/;
 
@@ -209,34 +211,82 @@ export async function saveClass(fd: FormData): Promise<ActionResult> {
       classId = newId();
       await sql.exec(`insert into classes (id, name, description, access_all, course_ids) values ($1, $2, $3, $4, $5)`, [classId, ...values]);
     }
-    // venda: categoria da vitrine, produto da Kiwify, preços e links do checkout de cada plano
+    // venda: categoria da vitrine, preços de cada plano e o checkout (Asaas: criado sozinho; Kiwify: link colado)
     const category = ['enem', 'superior', 'concurso'].includes(str(fd, 'category', 20)) ? str(fd, 'category', 20) : 'enem';
     const forSale = bool(fd, 'for_sale');
-    const link = (k: string) => {
-      const v = str(fd, k, 500);
-      return /^https:\/\/[^\s"'<>]+$/.test(v) ? v : '';
+    const prices = {
+      monthly: parseMoney(str(fd, 'price_monthly', 30)),
+      yearly: parseMoney(str(fd, 'price_yearly', 30)),
+      lifetime: parseMoney(str(fd, 'price_lifetime', 30)),
     };
-    const checkouts = { m: link('checkout_monthly'), y: link('checkout_yearly'), l: link('checkout_lifetime') };
-    if (forSale && !checkouts.m && !checkouts.y && !checkouts.l)
-      return { error: 'Para vender, cole o link do checkout da Kiwify de pelo menos um plano (mensal, anual ou vitalício).' };
-    await sql.exec(
-      `update classes set category = $2, for_sale = $3, kiwify_product = $4, price_monthly = $5, price_yearly = $6, price_lifetime = $7,
-         checkout_monthly = $8, checkout_yearly = $9, checkout_lifetime = $10, sale_text = $11, cover_url = $12 where id = $1`,
-      [
-        classId,
-        category,
-        forSale,
-        str(fd, 'kiwify_product', 120),
-        checkouts.m ? parseMoney(str(fd, 'price_monthly', 30)) : null,
-        checkouts.y ? parseMoney(str(fd, 'price_yearly', 30)) : null,
-        checkouts.l ? parseMoney(str(fd, 'price_lifetime', 30)) : null,
-        checkouts.m,
-        checkouts.y,
-        checkouts.l,
-        str(fd, 'sale_text', 4000),
-        str(fd, 'cover_url', 2000),
-      ],
-    );
+    const saleText = str(fd, 'sale_text', 4000);
+    const cover = str(fd, 'cover_url', 2000);
+    const cur = await sql.one<{ asaas_links: AsaasLinks }>(`select asaas_links from classes where id = $1`, [classId]);
+    const hasLinks = Object.values(cur?.asaas_links ?? {}).some((l) => l?.active);
+
+    if (asaasConnected(await getAsaas())) {
+      if (forSale && !prices.monthly && !prices.yearly && !prices.lifetime)
+        return { error: 'Para vender, informe o preço de pelo menos um plano (mensal, anual ou vitalício).' };
+      await sql.exec(
+        `update classes set category = $2, for_sale = $3, sale_text = $4, cover_url = $5, price_monthly = $6, price_yearly = $7, price_lifetime = $8 where id = $1`,
+        [classId, category, forSale, saleText, cover, prices.monthly, prices.yearly, prices.lifetime],
+      );
+      if (forSale || hasLinks) {
+        const h = await headers();
+        const site = `${h.get('x-forwarded-proto') ?? 'https'}://${h.get('x-forwarded-host') ?? h.get('host')}`;
+        let synced;
+        try {
+          synced = await syncClassLinks({
+            classId,
+            name,
+            description: str(fd, 'description', 1000),
+            prices,
+            forSale,
+            links: cur?.asaas_links ?? {},
+            successUrl: site.startsWith('https://') ? `${site}/cursos?comprou=1` : undefined,
+          });
+        } catch (e) {
+          refresh();
+          return {
+            error: `A turma foi salva, mas o Asaas não criou os links de pagamento. ${e instanceof AsaasError ? e.message : 'Tente salvar de novo.'}`,
+            id: classId,
+          };
+        }
+        await sql.exec(`update classes set asaas_links = $2, checkout_monthly = $3, checkout_yearly = $4, checkout_lifetime = $5 where id = $1`, [
+          classId,
+          JSON.stringify(synced.links),
+          synced.checkout.monthly,
+          synced.checkout.yearly,
+          synced.checkout.lifetime,
+        ]);
+      }
+    } else {
+      const link = (k: string) => {
+        const v = str(fd, k, 500);
+        return /^https:\/\/[^\s"'<>]+$/.test(v) ? v : '';
+      };
+      const checkouts = { m: link('checkout_monthly'), y: link('checkout_yearly'), l: link('checkout_lifetime') };
+      if (forSale && !checkouts.m && !checkouts.y && !checkouts.l)
+        return { error: 'Para vender, cole o link do checkout da Kiwify de pelo menos um plano (mensal, anual ou vitalício).' };
+      await sql.exec(
+        `update classes set category = $2, for_sale = $3, kiwify_product = $4, price_monthly = $5, price_yearly = $6, price_lifetime = $7,
+           checkout_monthly = $8, checkout_yearly = $9, checkout_lifetime = $10, sale_text = $11, cover_url = $12 where id = $1`,
+        [
+          classId,
+          category,
+          forSale,
+          str(fd, 'kiwify_product', 120),
+          checkouts.m ? prices.monthly : null,
+          checkouts.y ? prices.yearly : null,
+          checkouts.l ? prices.lifetime : null,
+          checkouts.m,
+          checkouts.y,
+          checkouts.l,
+          saleText,
+          cover,
+        ],
+      );
+    }
     revalidatePath('/comprar', 'layout');
     revalidatePath('/cursos');
     refreshCatalog();
@@ -251,6 +301,8 @@ export async function deleteClass(id: string): Promise<ActionResult> {
   try {
     await requireAdminAction();
     if (!isDocId(id)) return { error: 'Inválido.' };
+    const links = (await sql.one<{ asaas_links: AsaasLinks }>(`select asaas_links from classes where id = $1`, [id]))?.asaas_links;
+    if (links) await deactivateLinks(links); // ninguém novo compra uma turma que não existe mais
     await sql.exec(`delete from classes where id = $1`, [id]); // alunos ficam sem turma (on delete set null)
     refreshCatalog();
     refresh();
@@ -261,9 +313,11 @@ export async function deleteClass(id: string): Promise<ActionResult> {
 }
 
 /** Produtos da Kiwify para ligar à turma (o webhook usa o produto para saber qual turma liberar). */
-export async function kiwifyProducts(): Promise<{ products?: KiwifyProduct[]; error?: string; connected?: boolean }> {
+export async function kiwifyProducts(): Promise<{ products?: KiwifyProduct[]; error?: string; connected?: boolean; asaas?: boolean }> {
   try {
     await requireAdminAction();
+    // com o Asaas conectado a plataforma cria os links sozinha: não precisa de produto da Kiwify
+    if (asaasConnected(await getAsaas())) return { asaas: true, connected: true, products: [] };
     if (!kiwifyConnected(await getKiwify())) return { connected: false, products: [] };
     return { connected: true, products: await listProducts() };
   } catch (e) {
@@ -277,7 +331,14 @@ export async function releaseClass(fd: FormData): Promise<ActionResult & { count
     await requireAdminAction();
     const classId = str(fd, 'class_id', 64);
     if (!isDocId(classId) || !(await sql.one(`select 1 from classes where id = $1`, [classId]))) return { error: 'Turma não encontrada.' };
-    const emails = [...new Set(str(fd, 'emails', 20000).toLowerCase().split(/[\s,;]+/).filter((e) => EMAIL_RE.test(e)))].slice(0, 500);
+    const emails = [
+      ...new Set(
+        str(fd, 'emails', 20000)
+          .toLowerCase()
+          .split(/[\s,;]+/)
+          .filter((e) => EMAIL_RE.test(e)),
+      ),
+    ].slice(0, 500);
     if (!emails.length) return { error: 'Digite pelo menos um e-mail válido.' };
     const untilRaw = str(fd, 'until', 10);
     const until = /^\d{4}-\d{2}-\d{2}$/.test(untilRaw) ? new Date(`${untilRaw}T23:59:59-03:00`).toISOString() : null;
