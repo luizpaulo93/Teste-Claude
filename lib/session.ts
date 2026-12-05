@@ -26,6 +26,8 @@ export interface Viewer {
   canQuestoes: boolean;
   /** Participa da mentoria (individual, em grupo ou pela turma). */
   hasMentoria: boolean;
+  /** Vê o faturamento (admin ou equipe do faturamento) */
+  canBilling: boolean;
   /** Grupos de mentoria de que participa */
   mentoriaGroups: string[];
   /** Dados carimbados em cada página dos PDFs (null para o admin) */
@@ -58,7 +60,7 @@ export function missingProfile(p: Pick<Profile, 'full_name' | 'birth_date'>, cpf
   return out;
 }
 
-type UserRow = { profile: Partial<Profile> | null; student: Student | null; mentoria: boolean; groups: string[] } | null;
+type UserRow = { profile: Partial<Profile> | null; student: Student | null; mentoria: boolean; groups: string[]; billing: boolean } | null;
 
 /**
  * Dados do usuário guardados por 5 min. São renovados na hora quando o admin muda alunos,
@@ -71,12 +73,13 @@ function userRow(uid: string, key: string): Promise<UserRow> {
         `select (select to_jsonb(u) from users u where u.id = $1) as profile,
                 (select to_jsonb(s) from students s where s.id = $2) as student,
                 exists(select 1 from mentorias m where m.id = $2 and m.status = 'active') as mentoria,
+                exists(select 1 from staff_access a where a.email = $2 and a.sector = 'faturamento') as billing,
                 coalesce((select array_agg(g.id) from mentoria_groups g
                            where $2 = any(g.student_emails)
                               or (select s.class_id from students s where s.id = $2 and s.status = 'active') = any(g.class_ids)), '{}') as groups`,
         [uid, key],
       ),
-    ['viewer-v2', uid, key],
+    ['viewer-v3', uid, key],
     { tags: ['viewers', `viewer-${uid}`], revalidate: 300 },
   )();
 }
@@ -131,6 +134,7 @@ export const getViewer = cache(async (): Promise<Viewer | null> => {
       isAdmin ||
       (student?.questoes === true ? student.status === 'active' : student?.questoes === false ? false : isMember),
     hasMentoria: isAdmin || Boolean(row?.mentoria) || Boolean(row?.groups?.length),
+    canBilling: isAdmin || Boolean(row?.billing),
     mentoriaGroups: row?.groups ?? [],
     pdfOwner: isAdmin
       ? null

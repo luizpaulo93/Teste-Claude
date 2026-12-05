@@ -103,7 +103,7 @@ export async function addAdmin(fd: FormData): Promise<ActionResult> {
     if (!EMAIL_RE.test(email)) return { error: 'E-mail inválido.' };
     await sql.exec(`insert into admins (email) values ($1) on conflict do nothing`, [email]);
     await setRoleByEmail(email, 'admin');
-    revalidatePath('/admin/config');
+    revalidatePath('/admin/config', 'layout');
     return { ok: true };
   } catch (e) {
     return fail(e);
@@ -118,7 +118,7 @@ export async function removeAdmin(email: string): Promise<ActionResult> {
     if (e === BOOTSTRAP_ADMIN) return { error: 'Este é o administrador principal.' };
     await sql.exec(`delete from admins where email = $1`, [e]);
     await setRoleByEmail(e, 'student');
-    revalidatePath('/admin/config');
+    revalidatePath('/admin/config', 'layout');
     return { ok: true };
   } catch (err) {
     return fail(err);

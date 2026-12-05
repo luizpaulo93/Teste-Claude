@@ -13,6 +13,7 @@ import {
   Target,
   Users,
   UsersRound,
+  Wallet,
 } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useRef } from "react";
@@ -31,6 +32,7 @@ export const ADMIN_TABS = [
   { href: "/desempenho", label: "Desempenho", icon: Trophy },
   { href: "/admin/calendario", label: "Calendário", icon: CalendarDays },
   { href: "/admin/mentoria", label: "Mentoria", icon: Target },
+  { href: "/faturamento", label: "Faturamento", icon: Wallet },
   { href: "/admin/config", label: "Configurações", icon: Settings },
 ];
 
@@ -48,7 +50,7 @@ export function AdminNav({ mentoriaAlert = 0 }: { mentoriaAlert?: number }) {
       );
   }, [pathname]);
   // Só nas telas de gestão (e em Desempenho/Calendário, que o admin abre daqui)
-  if (!/^\/(admin|desempenho|calendario)(\/|$)/.test(pathname)) return null;
+  if (!/^\/(admin|desempenho|calendario|faturamento)(\/|$)/.test(pathname)) return null;
   return (
     // celular e tablet em pé: fica preso no topo ao rolar. Na tela grande o menu do admin fica na lateral
     <div

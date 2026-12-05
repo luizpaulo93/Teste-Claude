@@ -5,7 +5,6 @@ import {
   ChevronDown,
   CalendarDays,
   ClipboardCheck,
-  Compass,
   FileQuestion,
   Heart,
   Home,
@@ -17,7 +16,9 @@ import {
   Shield,
   Sun,
   Target,
+  Store,
   User,
+  Wallet,
   X,
 } from 'lucide-react';
 import Link from 'next/link';
@@ -62,6 +63,7 @@ export function AppShell({
   isAdmin,
   isMember,
   canQuestoes = isMember,
+  canBilling = false,
   hasMentoria,
   liveNow = false,
   mentoriaAlert = 0,
@@ -73,6 +75,8 @@ export function AppShell({
   isAdmin: boolean;
   isMember: boolean;
   canQuestoes?: boolean;
+  /** equipe do faturamento (vê só o faturamento) */
+  canBilling?: boolean;
   hasMentoria: boolean;
   liveNow?: boolean;
   mentoriaAlert?: number;
@@ -94,7 +98,7 @@ export function AppShell({
 
   const items: NavItem[] = [
     { href: '/', label: 'Início', icon: Home },
-    { href: '/cursos', label: 'Cursos', icon: Compass },
+    { href: '/cursos', label: 'Vitrine', icon: Store },
     { href: '/ao-vivo', label: 'Ao vivo', icon: Radio, show: isMember, dot: liveNow, live: liveNow },
     { href: '/minhas-aulas', label: 'Minhas aulas', icon: Heart },
     // Desempenho no lugar de Simulados (e Simulados no lugar de Desempenho)
@@ -105,6 +109,8 @@ export function AppShell({
     // Mentor vai direto para a gestão da mentoria (com aviso de dúvidas sem resposta)
     { href: isAdmin ? '/admin/mentoria' : '/mentoria', label: 'Mentoria', icon: Target, show: hasMentoria, dot: mentoriaAlert > 0 },
     { href: '/calendario', label: 'Calendário', icon: CalendarDays, dot: fresh('/calendario', news.calendario) },
+    // equipe do faturamento (o admin vê no menu Admin)
+    { href: '/faturamento', label: 'Faturamento', icon: Wallet, show: canBilling && !isAdmin },
   ].filter((i) => i.show !== false);
 
   const isActive = (href: string) => (href === '/' ? pathname === '/' : pathname.startsWith(href));

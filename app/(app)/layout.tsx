@@ -1,6 +1,7 @@
 import { redirect } from 'next/navigation';
 import { after } from 'next/server';
 import { syncYoutubeLives } from '@/lib/youtube-sync';
+import { revokeExpired } from '@/lib/sales';
 import { PdfOwnerProvider } from '@/components/pdf-owner';
 import { AppShell } from '@/components/shell/app-shell';
 import { AdminNav } from './admin/admin-nav';
@@ -20,6 +21,13 @@ export default async function AppLayout({ children }: { children: React.ReactNod
 
   // Lives dos canais do YouTube (agendou, entrou no ar, terminou): busca depois de responder, no máximo a cada 3 min
   after(() => syncYoutubeLives().catch(() => null));
+  // assinaturas canceladas cujo período pago acabou: tira o acesso (no máximo a cada 10 min por servidor)
+  after(() => {
+    const g = globalThis as { __salesSweep?: number };
+    if (g.__salesSweep && Date.now() - g.__salesSweep < 600_000) return;
+    g.__salesSweep = Date.now();
+    return revokeExpired().then(() => undefined).catch(() => undefined);
+  });
   // Tudo vem do cache ou da consulta única do usuário: nenhuma consulta extra por página
   const liveNow = (await visibleLives(viewer, ['live'])).length > 0;
   // Mentor: aviso de dúvidas da mentoria sem resposta
@@ -34,6 +42,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
       isAdmin={viewer.isAdmin}
       isMember={viewer.isMember}
       canQuestoes={viewer.canQuestoes}
+      canBilling={viewer.canBilling}
       hasMentoria={viewer.hasMentoria}
       liveNow={liveNow}
       mentoriaAlert={mentoriaAlert}

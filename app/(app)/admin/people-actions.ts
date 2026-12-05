@@ -5,6 +5,8 @@ import { bool, dateOrNull, fail, refreshCatalog, requireAdminAction, str, type A
 import { emailKey, newId, sql, tx } from '@/lib/db';
 import { BOOTSTRAP_ADMIN } from '@/lib/session';
 import { isDocId } from '@/lib/utils';
+import { parseMoney } from '@/lib/sales';
+import { kiwifyConnected, getKiwify, listProducts, type KiwifyProduct } from '@/lib/kiwify';
 
 const EMAIL_RE = /^[^\s@/]+@[^\s@/]+\.[^\s@/]{2,}$/;
 
@@ -207,6 +209,36 @@ export async function saveClass(fd: FormData): Promise<ActionResult> {
       classId = newId();
       await sql.exec(`insert into classes (id, name, description, access_all, course_ids) values ($1, $2, $3, $4, $5)`, [classId, ...values]);
     }
+    // venda: categoria da vitrine, produto da Kiwify, preços e links do checkout de cada plano
+    const category = ['enem', 'superior', 'concurso'].includes(str(fd, 'category', 20)) ? str(fd, 'category', 20) : 'enem';
+    const forSale = bool(fd, 'for_sale');
+    const link = (k: string) => {
+      const v = str(fd, k, 500);
+      return /^https:\/\/[^\s"'<>]+$/.test(v) ? v : '';
+    };
+    const checkouts = { m: link('checkout_monthly'), y: link('checkout_yearly'), l: link('checkout_lifetime') };
+    if (forSale && !checkouts.m && !checkouts.y && !checkouts.l)
+      return { error: 'Para vender, cole o link do checkout da Kiwify de pelo menos um plano (mensal, anual ou vitalício).' };
+    await sql.exec(
+      `update classes set category = $2, for_sale = $3, kiwify_product = $4, price_monthly = $5, price_yearly = $6, price_lifetime = $7,
+         checkout_monthly = $8, checkout_yearly = $9, checkout_lifetime = $10, sale_text = $11, cover_url = $12 where id = $1`,
+      [
+        classId,
+        category,
+        forSale,
+        str(fd, 'kiwify_product', 120),
+        checkouts.m ? parseMoney(str(fd, 'price_monthly', 30)) : null,
+        checkouts.y ? parseMoney(str(fd, 'price_yearly', 30)) : null,
+        checkouts.l ? parseMoney(str(fd, 'price_lifetime', 30)) : null,
+        checkouts.m,
+        checkouts.y,
+        checkouts.l,
+        str(fd, 'sale_text', 4000),
+        str(fd, 'cover_url', 2000),
+      ],
+    );
+    revalidatePath('/comprar', 'layout');
+    revalidatePath('/cursos');
     refreshCatalog();
     refresh();
     return { ok: true, id: classId };
@@ -225,5 +257,16 @@ export async function deleteClass(id: string): Promise<ActionResult> {
     return { ok: true };
   } catch (e) {
     return fail(e, 'Não foi possível excluir.');
+  }
+}
+
+/** Produtos da Kiwify para ligar à turma (o webhook usa o produto para saber qual turma liberar). */
+export async function kiwifyProducts(): Promise<{ products?: KiwifyProduct[]; error?: string; connected?: boolean }> {
+  try {
+    await requireAdminAction();
+    if (!kiwifyConnected(await getKiwify())) return { connected: false, products: [] };
+    return { connected: true, products: await listProducts() };
+  } catch (e) {
+    return fail(e);
   }
 }

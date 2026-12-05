@@ -1,15 +1,15 @@
 'use client';
 
-import { FlaskConical, ShieldCheck, Trash2 } from 'lucide-react';
+import { FlaskConical } from 'lucide-react';
 import { ActionForm } from '@/components/admin/action-form';
 import { ImageUpload } from '@/components/admin/uploads';
 import { Card, Field, Input } from '@/components/ui';
 import { ActionButton, SubmitButton, Switch } from '@/components/ui-client';
 import type { PlatformSettings } from '@/lib/types';
 import { loadDemo, removeDemo } from '../demo-actions';
-import { addAdmin, removeAdmin, saveSettings } from '../misc-actions';
+import { saveSettings } from '../misc-actions';
 
-export function SettingsForm({ settings, admins }: { settings: PlatformSettings; admins: string[] }) {
+export function SettingsForm({ settings }: { settings: PlatformSettings }) {
   return (
     <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_380px]">
       <Card className="p-5">
@@ -58,36 +58,6 @@ export function SettingsForm({ settings, admins }: { settings: PlatformSettings;
               Apagar exemplos
             </ActionButton>
           </div>
-        </Card>
-        <Card className="p-5">
-          <p className="flex items-center gap-2 text-sm font-bold text-ink">
-            <ShieldCheck className="size-4 text-brand" /> Administradores
-          </p>
-          <p className="mt-1 mb-4 text-xs text-muted">Têm acesso total ao painel. Use o mesmo e-mail do login.</p>
-          <ul className="mb-4 space-y-2">
-            {admins.map((email) => (
-              <li key={email} className="flex items-center gap-2 rounded-xl border border-line bg-surface-2/60 px-3 py-2 text-sm">
-                <span className="min-w-0 flex-1 truncate text-ink">{email}</span>
-                <ActionButton
-                  action={() => removeAdmin(email)}
-                  confirm={`Remover ${email} dos administradores?`}
-                  success="Administrador removido"
-                  variant="ghost"
-                  size="sm"
-                  className="px-1.5 hover:text-danger"
-                  title="Remover"
-                >
-                  <Trash2 className="size-3.5" />
-                </ActionButton>
-              </li>
-            ))}
-          </ul>
-          <ActionForm action={addAdmin} success="Administrador adicionado" resetOnSuccess className="flex gap-2">
-            <Input name="email" type="email" required placeholder="email@exemplo.com" className="h-10" />
-            <SubmitButton size="md" pendingText="…">
-              Adicionar
-            </SubmitButton>
-          </ActionForm>
         </Card>
       </div>
     </div>

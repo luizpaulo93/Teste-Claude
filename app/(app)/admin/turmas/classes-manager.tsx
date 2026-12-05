@@ -8,17 +8,21 @@ import { Badge, Button, Card, Checkbox, EmptyState, Field, Input, Textarea } fro
 import { ActionButton, Modal, SubmitButton, Switch } from '@/components/ui-client';
 import type { ClassGroup, Course } from '@/lib/types';
 import { deleteClass, saveClass } from '../people-actions';
+import { SaleFields, type SaleInfo } from './sale-fields';
 
 export function ClassesManager({
   classes,
   links,
   courses,
   counts,
+  sales = {},
 }: {
   classes: ClassGroup[];
   links: { class_id: string; course_id: string }[];
   courses: Pick<Course, 'id' | 'title' | 'is_free'>[];
   counts: Record<string, number>;
+  /** venda de cada turma (categoria, produto da Kiwify, preços, checkout) */
+  sales?: Record<string, SaleInfo>;
 }) {
   const [edit, setEdit] = useState<{ cls?: ClassGroup } | null>(null);
   const coursesOf = (id: string) => links.filter((l) => l.class_id === id).map((l) => l.course_id);
@@ -47,6 +51,15 @@ export function ClassesManager({
                     </Badge>
                   </Link>
                 </div>
+                {sales[c.id]?.for_sale && (
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    <Badge tone="success">À venda</Badge>
+                    <Badge>{{ enem: 'ENEM e vestibulares', superior: 'Ensino superior', concurso: 'Concursos públicos' }[sales[c.id].category] ?? 'ENEM e vestibulares'}</Badge>
+                    <Link href={`/comprar/${c.id}`} target="_blank" className="text-[11px] font-semibold text-brand">
+                      Página de vendas ↗
+                    </Link>
+                  </div>
+                )}
                 <div className="mt-4 flex flex-1 flex-wrap content-start gap-1.5">
                   {c.access_all ? (
                     <Badge tone="success">Acesso a todos os cursos</Badge>
@@ -111,6 +124,7 @@ export function ClassesManager({
                 {!courses.length && <p className="text-sm text-muted">Crie cursos primeiro.</p>}
               </div>
             </div>
+            <SaleFields sale={edit.cls ? sales[edit.cls.id] : undefined} />
             <div className="flex justify-end">
               <SubmitButton>Salvar turma</SubmitButton>
             </div>

@@ -4,7 +4,8 @@ import { publicConfigProblem } from '@/lib/firebase/config';
 import { databaseConfigProblem } from '@/lib/db-config';
 
 // /.well-known: verificação do app Android (assetlinks.json) precisa abrir sem login
-const PUBLIC_PATHS = ['/login', '/auth', '/configurar', '/site', '/api/', '/.well-known/'];
+// /comprar: vitrine e páginas de venda abertas a qualquer pessoa
+const PUBLIC_PATHS = ['/login', '/auth', '/configurar', '/site', '/api/', '/.well-known/', '/comprar'];
 const SESSION_COOKIE = '__session';
 
 /**

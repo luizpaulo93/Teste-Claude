@@ -1019,3 +1019,34 @@ create table if not exists purchases (
 );
 create index if not exists purchases_email_idx on purchases (email, status);
 create index if not exists purchases_sub_idx on purchases (provider, subscription_ref);
+
+-- ============================================================================
+-- Versão 42: vendas pela Kiwify e equipe por setor.
+-- Turma ligada a um produto da Kiwify (o webhook dela libera/tira o acesso) e os links do checkout de
+-- cada plano. Categorias da vitrine: enem (ENEM e vestibulares) | superior (Ensino superior) | concurso.
+-- staff_access: pessoas (e-mail do Google) com acesso a um setor só, ex.: faturamento.
+-- ============================================================================
+alter table classes add column if not exists kiwify_product text not null default '';
+alter table classes add column if not exists checkout_monthly text not null default '';
+alter table classes add column if not exists checkout_yearly text not null default '';
+alter table classes add column if not exists checkout_lifetime text not null default '';
+create table if not exists staff_access (
+  email text not null,
+  sector text not null,
+  created_at timestamptz not null default now(),
+  primary key (email, sector)
+);
+-- lançamentos do faturamento: cada aviso de pagamento (aprovada, renovada, atrasada, cancelada, reembolso, chargeback)
+create table if not exists payment_events (
+  id text primary key,
+  provider text not null,
+  order_ref text not null,
+  event text not null,                -- approved | renewed | late | canceled | refunded | chargeback
+  email text not null default '',
+  class_id text not null default '',
+  plan text not null default '',
+  amount int not null default 0,      -- centavos (positivo; reembolso/chargeback descontam no relatório)
+  created_at timestamptz not null default now(),
+  unique (provider, order_ref, event)
+);
+create index if not exists payment_events_time_idx on payment_events (created_at desc);

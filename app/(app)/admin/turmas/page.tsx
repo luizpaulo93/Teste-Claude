@@ -2,12 +2,17 @@ import type { Metadata } from 'next';
 import { PageHeader } from '@/components/ui';
 import { getCatalogData, sql } from '@/lib/db';
 import { ClassesManager } from './classes-manager';
+import type { SaleInfo } from './sale-fields';
 
 export const metadata: Metadata = { title: 'Turmas · Admin' };
 
 export default async function AdminClasses() {
-  const [catalog, rows] = await Promise.all([
+  const [catalog, saleRows, rows] = await Promise.all([
     getCatalogData(),
+    sql.query<SaleInfo & { id: string }>(
+      `select id, category, for_sale, kiwify_product, price_monthly, price_yearly, price_lifetime, checkout_monthly, checkout_yearly, checkout_lifetime,
+              sale_text, cover_url from classes`,
+    ),
     sql.query<{ class_id: string; n: number }>(`select class_id, count(*)::int as n from students where class_id is not null group by 1`),
   ]);
   const counts: Record<string, number> = Object.fromEntries(rows.map((r) => [r.class_id, r.n]));
@@ -22,6 +27,7 @@ export default async function AdminClasses() {
         links={links}
         courses={catalog.courses.map((c) => ({ id: c.id, title: c.title, is_free: c.is_free }))}
         counts={counts}
+        sales={Object.fromEntries(saleRows.map(({ id, ...r }) => [id, r]))}
       />
     </>
   );
